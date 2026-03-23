@@ -1,266 +1,189 @@
-# Analytics Service Architecture
+# Analytics Service ARCHITECTURE.md
 Version: 0.1.0
+Date: 2026-03-23
 Language: Go
 Framework: Gin 1.12.0
 
-## 1. Service Overview
+## 1. Service Responsibility
+analytics-service owns real-time manager KPIs, historical restaurant and organization rollups, and the manager-only live analytics stream. It does not own order, menu, feedback, or user authority, and it does not provide owner realtime sockets in v0.1. Its primary responsibilities are event ingestion, Redis live counters, and PostgreSQL rollup storage with a dedicated read path.
 
-- Responsibility in the system:
-  - Maintains real-time operational KPIs and historical rollups for manager and owner analytics.
-  - Bridges RabbitMQ event streams into Redis live counters and analytical Postgres projections.
-- What it owns:
-  - Databases `cauppo_analytics` and read path `cauppo_analytics_read`
-  - Daily/hourly/item rollups
-  - Manager realtime analytics stream at `/v1/manager/analytics/live`
-- What it does NOT own:
-  - Order, menu, feedback, user, or notification authority
-  - Owner realtime websocket delivery; owners are REST-only in v0.1
-
-## 2. Tech Stack
-
-- Language/runtime:
-  - Go 1.26
-- Framework:
-  - Gin 1.12.0
-- Key dependencies:
-  - PostgreSQL 18.3 primary + analytics read replica
-  - Redis 8.6.1 for live counters and hot dashboard snapshots
-  - RabbitMQ 4.2.5 for event consumption and rollup-complete publication
-  - WebSocket support through Gin-compatible upgrader stack
-  - Internal HTTP client for `user-service` restaurant-to-organization resolution
-- Test runner and libraries:
-  - `go test`
-  - `httptest` integration tests
-  - JSON Schema fixture validation for consumed/emitted events
-  - k6 for counter-update throughput and websocket fan-out performance
+## 2. Technology Stack
+| Component | Library/Version | Purpose |
+|---|---|---|
+| Language | Go 1.26 | Service implementation language |
+| Framework | Gin 1.12.0 | HTTP routing and middleware composition |
+| Database Driver | github.com/jackc/pgx/v5 5.7.0 | PostgreSQL access |
+| Cache | github.com/redis/go-redis/v9 9.7.0 | Live counters and hot dashboard snapshots |
+| Messaging | github.com/rabbitmq/amqp091-go 1.10.0 | RabbitMQ event consumption and publication |
+| Database | PostgreSQL 18.3 | Primary analytics store plus read replica |
+| Broker | RabbitMQ 4.2.5 | Cross-service async event bus |
+| Testing | go test | Integration, contract, and benchmark test runner |
+| Containerization | Docker | Multi-stage build and runtime packaging |
 
 ## 3. Directory Structure
-
 ```text
-.
-├── cmd/api/
-├── internal/
-│   ├── config/                 # Env/config parsing
-│   ├── http/
-│   │   ├── handlers/           # Manager/owner REST + websocket handlers
-│   │   ├── middleware/         # Auth, trace, error mapping
-│   │   └── presenters/         # Response formatting
-│   ├── domain/
-│   │   ├── live/               # Redis counter updates and manager live snapshots
-│   │   ├── rollups/            # Daily/hourly aggregation jobs
-│   │   ├── reports/            # Historical query services
-│   │   └── ownership/          # Owner cross-restaurant aggregation
-│   ├── persistence/            # Primary/read-replica repositories
-│   ├── cache/                  # Redis key management
-│   ├── integrations/
-│   │   └── userservice/        # Batch resolve org/restaurant mappings
-│   ├── events/                 # RabbitMQ consumers/publishers
-│   ├── websocket/              # Manager live analytics stream
-│   └── lib/
+analytics-service/
+├── cmd/
+│   ├── api/
+│   └── server/
 ├── contracts/
 │   ├── events/
 │   └── ws/
+├── internal/
+│   ├── cache/
+│   ├── config/
+│   ├── db/
+│   ├── domain/
+│   ├── events/
+│   ├── handler/
+│   ├── http/
+│   ├── integrations/
+│   ├── lib/
+│   ├── middleware/
+│   ├── persistence/
+│   ├── router/
+│   └── websocket/
 ├── migrations/
 ├── tests/
-│   ├── integration/
-│   ├── contract/
 │   ├── benchmarks/
-│   └── fixtures/
+│   ├── contract/
+│   ├── fixtures/
+│   └── integration/
+├── ARCHITECTURE.md
 ├── Dockerfile
 ├── go.mod
 ├── go.sum
-└── ARCHITECTURE.md
+└── Makefile
 ```
 
 ## 4. API Catalog
+| Method | Path | Auth | Role(s) | Summary |
+|---|---|---|---|---|
+| GET | /health | No | — | Liveness and dependency health check |
+| GET | /v1/manager/analytics/overview | Yes | MANAGER | Read today’s realtime overview for the selected restaurant |
+| GET | /v1/manager/analytics/stats | Yes | MANAGER | Read historical restaurant analytics |
+| WS | /v1/manager/analytics/live | Yes | MANAGER | Subscribe to manager realtime analytics updates |
+| GET | /v1/owner/analytics/overview | Yes | OWNER | Read aggregated organization overview |
+| GET | /v1/owner/analytics/stats | Yes | OWNER | Read aggregated organization statistics |
+| GET | /v1/owner/analytics/feedback/global | Yes | OWNER | Read aggregated feedback metrics across the organization |
 
-| Method | Path | Auth Required | Description | Request summary | Success summary |
-|---|---|---|---|---|---|
-| GET | `/v1/manager/analytics/overview` | MANAGER | Realtime today overview | Header JWT | Today KPIs, recent orders, popular items |
-| GET | `/v1/manager/analytics/stats` | MANAGER | Historical restaurant analytics | `period` or custom date range | Summary + revenue/status/hour/category/item breakdowns |
-| WS | `/v1/manager/analytics/live` | MANAGER | Realtime manager dashboard stream | JWT at connect | Live updates, popular-item deltas, status-change messages |
-| GET | `/v1/owner/analytics/overview` | OWNER | Cross-restaurant overview | Header JWT | Aggregated organization KPIs + by-restaurant slice |
-| GET | `/v1/owner/analytics/stats` | OWNER | Cross-restaurant period analytics | `period`, date range, optional `restaurantId` | Aggregated stats + trend/comparison data |
-| GET | `/v1/owner/analytics/feedback/global` | OWNER | Aggregated feedback metrics | Header JWT | Rating distribution + restaurant ranking summary |
-
-Canonical note:
-- Owner analytics remain REST-only; no owner websocket endpoint is allowed in v0.1.
+### Internal Endpoints (if any)
+No canonical internal REST endpoints are exposed by analytics-service in v0.1.
 
 ## 5. Data Models
+### Table: analytics_daily_rollup
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| id | UUID | PK | Rollup ID |
+| restaurant_id | UUID | FK -> restaurants, NOT NULL | Restaurant UUID |
+| date | DATE | NOT NULL | Rollup date |
+| total_revenue | DECIMAL(12,2) | DEFAULT 0 | Daily revenue |
+| orders_count | INTEGER | DEFAULT 0 | Total orders |
+| served_count | INTEGER | DEFAULT 0 | Served orders |
+| cancelled_count | INTEGER | DEFAULT 0 | Cancelled orders |
+| average_order_value | DECIMAL(10,2) | DEFAULT 0 | Average order value |
+| peak_hour | SMALLINT | CHECK 0-23 | Busiest hour |
+| created_at | TIMESTAMPTZ | DEFAULT NOW() | Creation timestamp |
+| updated_at | TIMESTAMPTZ | DEFAULT NOW() | Last update timestamp |
 
-Databases: `cauppo_analytics` (write primary), `cauppo_analytics_read` (heavy read path)
+### Table: analytics_hourly_rollup
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| id | UUID | PK | Rollup ID |
+| restaurant_id | UUID | FK -> restaurants, NOT NULL | Restaurant UUID |
+| date | DATE | NOT NULL | Rollup date |
+| hour | SMALLINT | CHECK 0-23, NOT NULL | Hour of day |
+| revenue | DECIMAL(12,2) | DEFAULT 0 | Hourly revenue |
+| orders_count | INTEGER | DEFAULT 0 | Hourly orders |
+| created_at | TIMESTAMPTZ | DEFAULT NOW() | Creation timestamp |
 
-### Physical tables owned by this service
+### Table: analytics_item_stats
+| Column | Type | Constraints | Notes |
+|---|---|---|---|
+| id | UUID | PK | Stats ID |
+| restaurant_id | UUID | FK -> restaurants, NOT NULL | Restaurant UUID |
+| menu_item_id | UUID | FK -> menu_items, NOT NULL | Menu item UUID |
+| date | DATE | NOT NULL | Stats date |
+| ordered_count | INTEGER | DEFAULT 0 | Times ordered |
+| revenue | DECIMAL(12,2) | DEFAULT 0 | Item revenue |
+| created_at | TIMESTAMPTZ | DEFAULT NOW() | Creation timestamp |
+| updated_at | TIMESTAMPTZ | DEFAULT NOW() | Last update timestamp |
 
-#### `analytics_daily_rollup`
+## 6. Events Published
+| Exchange | Routing Key | Trigger | Payload Fields |
+|---|---|---|---|
+| cauppo.analytics | analytics.daily_rollup_completed | Daily rollup job completes | restaurantId, date, totalRevenue, ordersCount, servedCount, cancelledCount, averageOrderValue, peakHour |
 
-| Column | Type | Constraints |
+## 7. Events Consumed
+| Exchange | Routing Key | Handler Action |
 |---|---|---|
-| `id` | UUID | PK |
-| `restaurant_id` | UUID | logical ref to restaurant authority, not null |
-| `date` | date | not null |
-| `total_revenue` | decimal(12,2) | default 0 |
-| `orders_count` | integer | default 0 |
-| `served_count` | integer | default 0 |
-| `cancelled_count` | integer | default 0 |
-| `average_order_value` | decimal(10,2) | default 0 |
-| `peak_hour` | smallint | check 0-23 |
-| `created_at` | timestamptz | default now() |
-| `updated_at` | timestamptz | default now() |
+| cauppo.orders | order.created | Increment live counters and item stats |
+| cauppo.orders | order.status_changed | Update active and served counters and push manager live updates |
+| cauppo.orders | order.cancelled | Decrement active counts and increment cancelled counts |
+| cauppo.feedback | feedback.submitted | Maintain feedback metrics for manager and owner views |
+| cauppo.menu | menu_item.created | Initialize item analytics rows |
+| cauppo.menu | menu_item.deleted | Archive item analytics lineage |
+| cauppo.menu | category.deleted | Repair orphaned category aggregates |
+| cauppo.menu | extra.deleted | Keep attribution views consistent |
+| cauppo.orders | promo.redeemed | Track promotion usage and discount impact |
+| cauppo.subscriptions | subscription.created | Feed owner business KPIs |
+| cauppo.subscriptions | subscription.renewed | Feed owner business KPIs |
+| cauppo.payments | payment.succeeded | Feed owner business KPIs |
 
-Unique key:
-- `(restaurant_id, date)`
-
-#### `analytics_hourly_rollup`
-
-| Column | Type | Constraints |
+## 8. Dependencies
+### Upstream (services this service calls)
+| Service | Purpose | Contract Location |
 |---|---|---|
-| `id` | UUID | PK |
-| `restaurant_id` | UUID | logical ref to restaurant authority, not null |
-| `date` | date | not null |
-| `hour` | smallint | not null, check 0-23 |
-| `revenue` | decimal(12,2) | default 0 |
-| `orders_count` | integer | default 0 |
-| `created_at` | timestamptz | default now() |
+| user-service | Resolve restaurant-to-organization mappings for owner aggregation | project_management/SYSTEM_ARCHITECTURE.md §2.4 |
 
-Unique key:
-- `(restaurant_id, date, hour)`
-
-#### `analytics_item_stats`
-
-| Column | Type | Constraints |
+### Downstream (services that call this service)
+| Service | Via | Purpose |
 |---|---|---|
-| `id` | UUID | PK |
-| `restaurant_id` | UUID | logical ref to restaurant authority, not null |
-| `menu_item_id` | UUID | logical ref to menu-service item, not null |
-| `date` | date | not null |
-| `ordered_count` | integer | default 0 |
-| `revenue` | decimal(12,2) | default 0 |
-| `created_at` | timestamptz | default now() |
-| `updated_at` | timestamptz | default now() |
+| frontend | HTTPS REST and WebSocket | Manager and owner analytics views plus manager live dashboard |
+| observability workflows | RabbitMQ | Rollup-completion workflow trigger |
 
-Unique key:
-- `(restaurant_id, menu_item_id, date)`
+## 9. Coding Standards
+- Packages use lower-case nouns; exported symbols use PascalCase; internal helpers use camelCase.
+- HTTP failures must map to the shared error shape from SYSTEM_ARCHITECTURE.md §5.2, and WebSocket messages must use typed envelopes.
+- Logs must be structured JSON with timestamp, service, level, message, traceId, restaurantId, organizationId, eventType, rollupDate, and path.
+- Test files live under tests/ and cover public handlers, event-consumer behavior, and schema boundaries rather than repository-private details.
 
-### Redis live-counter model
+## 10. Testing Strategy
+| Test Type | Tooling | Location | Notes |
+|---|---|---|---|
+| Integration | go test | tests/integration | Event-to-counter, rollup, and report-query flows |
+| Contract | go test | tests/contract | Consumed event schemas and websocket message contracts |
+| Benchmark | go test -bench | tests/benchmarks | Counter updates, report queries, and websocket fan-out |
 
-| Key pattern | Description |
+### Task Mode Classification Guide
+| Scenario | Task Mode | Rationale |
+|---|---|---|
+| Config, scaffold, env setup | NO-TEST | Structural or wiring changes with no observable behavior |
+| New HTTP endpoint | CONTRACT-TDD | Request and response behavior is the contract surface |
+| Business rule (e.g., rollup generation, peak-hour logic) | BDD-TDD | Aggregation rules have precise pass/fail outcomes |
+| Cross-service API change | CONTRACT-CDC | frontend and observability consumers depend on these contracts |
+| UI page or component | IMPLEMENT-FIRST | Not applicable in this backend service |
+
+## 11. Infrastructure
+| Requirement | Value |
 |---|---|
-| `analytics:{restaurantId}:{date}:revenue` | Today revenue counter |
-| `analytics:{restaurantId}:{date}:orders` | Today orders count |
-| `analytics:{restaurantId}:{date}:served` | Today served count |
-| `analytics:{restaurantId}:{date}:cancelled` | Today cancelled count |
-| `analytics:{restaurantId}:{date}:active` | Current active orders |
-| `analytics:{restaurantId}:{date}:items:{itemId}` | Per-item counter hash |
-| `analytics:{restaurantId}:{date}:hourly:{hour}` | Hour bucket counter hash |
+| Database | cauppo_analytics + cauppo_analytics_read |
+| Redis | Yes |
+| RabbitMQ | Yes |
+| MinIO/R2 | No |
+| SMTP (Mailpit/Resend) | No |
+| Internal port | 8083 |
 
-Cross-service rule:
-- All restaurant and menu-item references are logical UUID references. The service never runs cross-database joins.
-
-## 6. Events
-
-### Published
-
-| Topic / Routing Key | Payload shape |
-|---|---|
-| `cauppo.analytics` / `analytics.daily_rollup_completed` | `{ restaurantId, date, totalRevenue, ordersCount, servedCount, cancelledCount, averageOrderValue, peakHour }` |
-
-### Subscribed
-
-| Topic / Routing Key | Purpose |
-|---|---|
-| `cauppo.orders` / `order.created` | Increment live counters and item stats |
-| `cauppo.orders` / `order.status_changed` | Update active/served counters and push manager live updates |
-| `cauppo.orders` / `order.cancelled` | Decrement active counts and increment cancelled counts |
-| `cauppo.feedback` / `feedback.submitted` | Maintain feedback metrics for manager/owner views |
-| `cauppo.menu` / `menu_item.created` | Initialize item analytics rows |
-| `cauppo.menu` / `menu_item.deleted` | Archive item analytics lineage |
-| `cauppo.menu` / `category.deleted` | Repair orphaned category aggregates |
-| `cauppo.menu` / `extra.deleted` | Keep attribution views consistent |
-| `cauppo.orders` / `promo.redeemed` | Track promotion usage and discount impact |
-| `cauppo.subscriptions` / `subscription.created` | Feed owner/business KPIs |
-| `cauppo.subscriptions` / `subscription.renewed` | Feed owner/business KPIs |
-| `cauppo.payments` / `payment.succeeded` | Feed owner/business KPIs |
-
-## 7. External Integrations
-
-| Integration | Usage | Auth pattern |
+## 12. Environment Variables
+| Variable | Required | Description |
 |---|---|---|
-| Redis | Live counters and hot dashboard snapshots | Private network URL |
-| RabbitMQ | Consume operational events and publish rollup completion | Private broker credentials |
-| `user-service` internal REST | Resolve restaurant-to-organization mappings for owner aggregation | Private network only |
-| Zitadel | Validate MANAGER and OWNER JWTs | Cached JWKS validation |
-
-## 8. Coding Standards
-
-- Naming conventions:
-  - Packages: lower-case nouns
-  - Exported symbols: PascalCase
-  - Internal vars/functions: camelCase
-- Error handling:
-  - REST failures use the shared system error contract.
-  - WebSocket messages use typed message envelopes and explicit `type` fields.
-- Logging:
-  - Structured JSON with `traceId`, `restaurantId`, `organizationId`, `eventType`, and `rollupDate` where applicable.
-- File organization rules:
-  - Event handlers update live counters first, then projection tables, then websocket snapshots.
-  - Read-replica query code stays separate from primary-write repositories.
-
-## 9. Testing Strategy
-
-- Runner/configuration:
-  - `go test ./...`
-  - Integration tests for live-counter updates and historical report queries
-  - Contract tests for consumed events and websocket message schemas
-  - k6 for order-event throughput and live websocket fan-out
-- Test locations:
-  - `tests/integration/` for event-to-counter and report flows
-  - `tests/contract/` for event schemas and websocket contracts
-  - `tests/benchmarks/` for high-volume aggregation paths
-- Task Mode classification guide:
-  - `NO-TEST`: Dockerfile changes, read-replica wiring, migration scaffolding
-  - `IMPLEMENT-FIRST`: No backend equivalent
-  - `BDD-TDD`: rollup generation, peak-hour calculation, trend comparison logic, counter decrement rules
-  - `CONTRACT-TDD`: manager/owner analytics endpoints and manager live websocket payloads
-  - `CONTRACT-CDC`: all consumed event schemas and the emitted daily-rollup event
-- Performance/load approach:
-  - Validate manager overview under <50ms target on hot path
-  - Validate owner queries off the read replica and ensure live dashboards do not depend on replica freshness
-
-## 10. Infrastructure Requirements
-
-- Database setup:
-  - Primary database: `cauppo_analytics`
-  - Read path: `cauppo_analytics_read`
-  - Service-scoped migrations apply only to the primary
-- Environment variables:
-  - `PORT=8083`
-  - `CAUPPO_ENV`
-  - `CAUPPO_TRACE_HEADER`
-  - `DATABASE_URL`
-  - `ANALYTICS_READ_REPLICA_URL`
-  - `REDIS_URL`
-  - `RABBITMQ_URL`
-  - `ZITADEL_ISSUER_URL`
-  - `ZITADEL_AUDIENCE`
-  - `USER_SERVICE_INTERNAL_URL`
-  - `ANALYTICS_LIVE_TTL_HOURS`
-- Environment contract:
-  - Supported runtime environments: `development`, `test`, `staging`, `production`.
-  - `CAUPPO_ENV` must be validated at startup against `development`, `test`, `staging`, and `production`; the process must exit on any other value.
-  - The repository-local `.env.example` is the canonical onboarding contract for the unprefixed runtime variables above. No parent-workspace or sibling-repository env file is part of this service contract.
-- Required Docker configuration:
-  - Multi-stage Go build to a minimal non-root runtime image
-  - Healthcheck against `/health`
-  - Private network access to Postgres, Redis, RabbitMQ, and `user-service`
-- Health check endpoint specification:
-  - `GET /health`
-  - Checks primary Postgres, read replica reachability, Redis, and RabbitMQ
-- Port assignment:
-  - Internal bind port `8083`
-
-## 11. Service-Specific Notes
-
-- Manager dashboards are realtime; owner analytics are intentionally delayed and REST-only.
-- Live counters are authoritative for “today” views; historical reports come from rollups/read replica.
-- Any future owner realtime feature requires a system-architecture change, not a local service-only change.
+| CAUPPO_ENV | Yes | Runtime environment: development, test, staging, or production |
+| PORT | Yes | HTTP bind port; default 8083 |
+| DATABASE_URL | Yes | Primary PostgreSQL connection string for cauppo_analytics |
+| ANALYTICS_READ_REPLICA_URL | Yes | Read-replica PostgreSQL connection string |
+| REDIS_URL | Yes | Redis connection string for live counters |
+| RABBITMQ_URL | Yes | RabbitMQ broker connection string |
+| ZITADEL_ISSUER_URL | Yes | Zitadel OIDC issuer URL |
+| ZITADEL_AUDIENCE | Yes | Expected JWT audience |
+| USER_SERVICE_INTERNAL_URL | Yes | Base URL for user-service internal endpoints |
+| ANALYTICS_LIVE_TTL_HOURS | Yes | TTL for live counter retention |
