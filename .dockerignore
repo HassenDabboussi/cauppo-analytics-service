@@ -1,0 +1,9 @@
+# .dockerignore for Go service
+.git
+.gitignore
+*.md
+*_test.go
+tests/
+testdata/
+.env*
+tmp/

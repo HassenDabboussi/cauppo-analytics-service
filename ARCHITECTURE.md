@@ -37,7 +37,7 @@ Framework: Gin 1.12.0
 ## 3. Directory Structure
 
 ```text
-analytics-service/
+.
 ├── cmd/api/
 ├── internal/
 │   ├── config/                 # Env/config parsing
@@ -245,6 +245,10 @@ Cross-service rule:
   - `ZITADEL_AUDIENCE`
   - `USER_SERVICE_INTERNAL_URL`
   - `ANALYTICS_LIVE_TTL_HOURS`
+- Environment contract:
+  - Supported runtime environments: `development`, `test`, `staging`, `production`.
+  - `CAUPPO_ENV` must be validated at startup against `development`, `test`, `staging`, and `production`; the process must exit on any other value.
+  - The repository-local `.env.example` is the canonical onboarding contract for the unprefixed runtime variables above. No parent-workspace or sibling-repository env file is part of this service contract.
 - Required Docker configuration:
   - Multi-stage Go build to a minimal non-root runtime image
   - Healthcheck against `/health`

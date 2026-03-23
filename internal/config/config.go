@@ -5,10 +5,18 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strings"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 	redis "github.com/redis/go-redis/v9"
 )
+
+var allowedCauppoEnvironments = map[string]struct{}{
+	"development": {},
+	"test":        {},
+	"staging":     {},
+	"production":  {},
+}
 
 // Config holds the runtime configuration required by analytics-service.
 type Config struct {
@@ -56,6 +64,10 @@ func Load() (Config, error) {
 	if len(missing) > 0 {
 		sort.Strings(missing)
 		return Config{}, &MissingEnvError{Missing: missing}
+	}
+
+	if _, err := validateCauppoEnv(); err != nil {
+		return Config{}, err
 	}
 
 	redisOptions, err := redis.ParseURL(redisURL)
@@ -116,4 +128,17 @@ func firstNonEmpty(names ...string) string {
 	}
 
 	return ""
+}
+
+func validateCauppoEnv() (string, error) {
+	environment := strings.TrimSpace(os.Getenv("CAUPPO_ENV"))
+	if environment == "" {
+		return "development", nil
+	}
+
+	if _, ok := allowedCauppoEnvironments[environment]; !ok {
+		return "", fmt.Errorf("invalid CAUPPO_ENV %q: must be one of development, test, staging, production", environment)
+	}
+
+	return environment, nil
 }
