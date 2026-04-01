@@ -7,6 +7,14 @@ Framework: Gin 1.12.0
 ## 1. Service Responsibility
 analytics-service owns real-time manager KPIs, historical restaurant and organization rollups, and the manager-only live analytics stream. It does not own order, menu, feedback, or user authority, and it does not provide owner realtime sockets in v0.1. Its primary responsibilities are event ingestion, Redis live counters, and PostgreSQL rollup storage with a dedicated read path.
 
+### Runtime Status (2025-07-26)
+- All four analytics REST endpoints are mounted and wired to real repository implementations: `GET /v1/manager/analytics/overview`, `GET /v1/manager/analytics/stats`, `GET /v1/owner/analytics/overview`, `GET /v1/owner/analytics/stats`.
+- Manager overview: Redis-backed live counters (`RedisManagerLiveRepository`) with fallback to PostgreSQL daily rollup (`PgxManagerRollupRepository`) when Redis misses.
+- Manager stats: PostgreSQL period aggregates via `PgxManagerStatsRepository`, reporting actual replica sync timestamp in freshness metadata.
+- Owner overview: PostgreSQL org-scoped aggregation across restaurants via `PgxOwnerAggregateRepository`, scoped by `organization_id` from JWT claims.
+- All four endpoints append a canonical `freshness` object — see §4.1.
+- Event consumers, live WebSocket stream (`/v1/manager/analytics/live`), and rollup persistence workers are not started from `cmd/server/main.go` yet.
+
 ## 2. Technology Stack
 | Component | Library/Version | Purpose |
 |---|---|---|
@@ -30,6 +38,7 @@ analytics-service/
 │   ├── events/
 │   └── ws/
 ├── internal/
+  │   ├── analytics/
 │   ├── cache/
 │   ├── config/
 │   ├── db/
@@ -69,6 +78,40 @@ analytics-service/
 
 ### Internal Endpoints (if any)
 No canonical internal REST endpoints are exposed by analytics-service in v0.1.
+
+### §4.1 Freshness Contract
+Every analytics REST response (`/overview` and `/stats` for both manager and owner) appends a `freshness` object:
+
+```json
+"freshness": {
+  "status": "fresh | stale | unavailable",
+  "asOf":   "<RFC3339 timestamp>",
+  "source": "redis | rollup | replica"
+}
+```
+
+| `status` | Meaning |
+|---|---|
+| `fresh` | Response used live Redis counters (7-day TTL window) or real-time data |
+| `stale` | Redis missed; response fell back to PostgreSQL daily rollup or read replica |
+| `unavailable` | No data exists for the requested range; response is HTTP 200 with zero/empty aggregates |
+
+| `source` | Meaning |
+|---|---|
+| `redis` | Data came from live Redis counters (`analytics:{restaurantId}:{date}:*` keys, 7-day TTL) |
+| `rollup` | Data came from `analytics_daily_rollup` table (PostgreSQL) |
+| `replica` | Data came from the read replica or a materialized projection; `asOf` reflects the replica's last sync time |
+
+**Read-path priority for manager overview:**
+1. Try `ManagerLiveRepository.GetTodayOverview` (Redis) → `fresh`, `redis`
+2. On Redis miss, try `ManagerRollupRepository.GetDailyRollup` (PostgreSQL) → `stale`, `rollup`
+3. No data in either source → zeros + empty arrays, `fresh`, `redis` (new restaurant)
+
+**Read-path for manager stats:** `ManagerStatsRepository.GetStats` queries `analytics_daily_rollup` for the period range; reports replica sync timestamp in `asOf`, `source = "replica"`.
+
+**Read-path for owner overview:** `OwnerAggregateRepository.GetOrgOverview` joins `analytics_daily_rollup` with `restaurants` filtered by `organization_id`; `source = "rollup"`.
+
+**Canonical TTL:** Live Redis counter keys retain **7 days** of data (not 48h). See `docs/SRS.md` and Sprint 7 canonical ruling.
 
 ## 5. Data Models
 ### Table: analytics_daily_rollup
