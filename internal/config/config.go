@@ -18,6 +18,10 @@ var allowedCauppoEnvironments = map[string]struct{}{
 	"production":  {},
 }
 
+var allowedTestEnvProvenances = map[string]struct{}{
+	"isolated-test": {},
+}
+
 // Config holds the runtime configuration required by analytics-service.
 type Config struct {
 	Port                    string
@@ -44,19 +48,40 @@ func (err *MissingEnvError) Error() string {
 
 // Load reads and validates analytics-service configuration from environment variables.
 func Load() (Config, error) {
+	environment, err := validateCauppoEnv()
+	if err != nil {
+		return Config{}, err
+	}
+
+	if err := validateApprovedTestRuntime(environment); err != nil {
+		return Config{}, err
+	}
+
 	var missing []string
 
-	port := requiredEnv(&missing, "PORT")
-	databaseURL := requiredEnv(&missing, "DATABASE_URL")
-	readReplicaURL := requiredEnv(&missing, "ANALYTICS_READ_REPLICA_URL")
-	redisURL := requiredEnv(&missing, "REDIS_URL")
-	rabbitMQURL := requiredEnv(&missing, "RABBITMQ_URL")
-	zitadelIssuer := firstNonEmpty("ZITADEL_ISSUER", "ZITADEL_ISSUER_URL")
+	port := requiredEnvForMode(&missing, environment, "PORT", "ANALYTICS_SERVICE_PORT")
+	databaseURL := requiredEnvForMode(&missing, environment, "DATABASE_URL", "ANALYTICS_SERVICE_DATABASE_URL")
+	readReplicaURL := requiredEnvForMode(&missing, environment, "ANALYTICS_READ_REPLICA_URL", "ANALYTICS_SERVICE_ANALYTICS_READ_REPLICA_URL")
+	redisURL := requiredEnvForMode(&missing, environment, "REDIS_URL", "ANALYTICS_SERVICE_REDIS_URL")
+	rabbitMQURL := requiredEnvForMode(&missing, environment, "RABBITMQ_URL", "ANALYTICS_SERVICE_RABBITMQ_URL")
+	zitadelIssuer := firstNonEmptyForMode(environment,
+		[]string{"ANALYTICS_SERVICE_ZITADEL_ISSUER", "ANALYTICS_SERVICE_ZITADEL_ISSUER_URL"},
+		[]string{"ZITADEL_ISSUER", "ZITADEL_ISSUER_URL"},
+	)
 	if zitadelIssuer == "" {
 		missing = append(missing, "ZITADEL_ISSUER")
 	}
-	zitadelJWKSURL := requiredEnv(&missing, "ZITADEL_JWKS_URL")
-	jwtAudience := firstNonEmpty("JWT_AUDIENCE", "ZITADEL_AUDIENCE")
+	zitadelJWKSURL := firstNonEmptyForMode(environment,
+		[]string{"ANALYTICS_SERVICE_ZITADEL_JWKS_URL"},
+		[]string{"ZITADEL_JWKS_URL"},
+	)
+	if zitadelJWKSURL == "" {
+		missing = append(missing, "ZITADEL_JWKS_URL")
+	}
+	jwtAudience := firstNonEmptyForMode(environment,
+		[]string{"ANALYTICS_SERVICE_JWT_AUDIENCE", "ANALYTICS_SERVICE_ZITADEL_AUDIENCE"},
+		[]string{"JWT_AUDIENCE", "ZITADEL_AUDIENCE"},
+	)
 	if jwtAudience == "" {
 		missing = append(missing, "JWT_AUDIENCE")
 	}
@@ -64,10 +89,6 @@ func Load() (Config, error) {
 	if len(missing) > 0 {
 		sort.Strings(missing)
 		return Config{}, &MissingEnvError{Missing: missing}
-	}
-
-	if _, err := validateCauppoEnv(); err != nil {
-		return Config{}, err
 	}
 
 	redisOptions, err := redis.ParseURL(redisURL)
@@ -78,9 +99,15 @@ func Load() (Config, error) {
 	if _, err := url.ParseRequestURI(databaseURL); err != nil {
 		return Config{}, fmt.Errorf("parse DATABASE_URL: %w", err)
 	}
+	if err := validateTestDatabaseURL(environment, "DATABASE_URL", databaseURL); err != nil {
+		return Config{}, err
+	}
 
 	if _, err := url.ParseRequestURI(readReplicaURL); err != nil {
 		return Config{}, fmt.Errorf("parse ANALYTICS_READ_REPLICA_URL: %w", err)
+	}
+	if err := validateTestDatabaseURL(environment, "ANALYTICS_READ_REPLICA_URL", readReplicaURL); err != nil {
+		return Config{}, err
 	}
 
 	if _, err := url.ParseRequestURI(rabbitMQURL); err != nil {
@@ -112,7 +139,7 @@ func Load() (Config, error) {
 }
 
 func requiredEnv(missing *[]string, name string) string {
-	value := os.Getenv(name)
+	value := strings.TrimSpace(os.Getenv(name))
 	if value == "" {
 		*missing = append(*missing, name)
 	}
@@ -122,12 +149,73 @@ func requiredEnv(missing *[]string, name string) string {
 
 func firstNonEmpty(names ...string) string {
 	for _, name := range names {
-		if value := os.Getenv(name); value != "" {
+		if value := strings.TrimSpace(os.Getenv(name)); value != "" {
 			return value
 		}
 	}
 
 	return ""
+}
+
+func requiredEnvForMode(missing *[]string, environment string, runtimeName string, testAlias string) string {
+	names := []string{runtimeName}
+	if environment == "test" && testAlias != "" {
+		names = []string{testAlias, runtimeName}
+	}
+
+	value := firstNonEmpty(names...)
+	if value == "" {
+		*missing = append(*missing, runtimeName)
+	}
+
+	return value
+}
+
+func firstNonEmptyForMode(environment string, testNames []string, runtimeNames []string) string {
+	if environment == "test" {
+		return firstNonEmpty(testNames...)
+	}
+
+	return firstNonEmpty(runtimeNames...)
+}
+
+func validateApprovedTestRuntime(environment string) error {
+	if environment != "test" {
+		return nil
+	}
+
+	if strings.TrimSpace(os.Getenv("CAUPPO_TEST_ENV_APPROVED")) != "true" {
+		return fmt.Errorf("test runtime requires CAUPPO_TEST_ENV_APPROVED=true")
+	}
+
+	provenance := strings.TrimSpace(os.Getenv("CAUPPO_ENV_PROVENANCE"))
+	if _, ok := allowedTestEnvProvenances[provenance]; !ok {
+		return fmt.Errorf("test runtime requires CAUPPO_ENV_PROVENANCE=isolated-test")
+	}
+
+	return nil
+}
+
+func validateTestDatabaseURL(environment string, name string, rawURL string) error {
+	if environment != "test" {
+		return nil
+	}
+
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("parse %s: %w", name, err)
+	}
+
+	databaseName := strings.TrimSpace(strings.TrimPrefix(parsed.Path, "/"))
+	if databaseName == "" {
+		return fmt.Errorf("%s must include a database name when CAUPPO_ENV=test", name)
+	}
+
+	if !strings.HasSuffix(databaseName, "_test") {
+		return fmt.Errorf("%s must target a _test database when CAUPPO_ENV=test", name)
+	}
+
+	return nil
 }
 
 func validateCauppoEnv() (string, error) {

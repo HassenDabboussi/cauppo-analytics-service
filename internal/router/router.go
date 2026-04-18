@@ -64,7 +64,8 @@ func New(cfg config.Config, version string, overrides ...Dependencies) *gin.Engi
 	owner := protected.Group("/v1/owner")
 	owner.Use(middleware.RequireRole(middleware.RoleOwner))
 	owner.GET("/analytics/overview", handler.NewOwnerAnalyticsOverview(deps.OwnerAggregateRepo))
-	owner.GET("/analytics/stats", handler.OwnerAnalyticsStats)
+	owner.GET("/analytics/stats", handler.NewOwnerAnalyticsStats(deps.OwnerAggregateRepo))
+	owner.GET("/analytics/feedback/global", handler.NewOwnerAnalyticsFeedbackGlobal(deps.OwnerAggregateRepo))
 
 	engine.NoRoute(func(c *gin.Context) {
 		apihttp.WriteError(c, http.StatusNotFound, "NOT_FOUND", "resource not found")

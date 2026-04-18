@@ -9,10 +9,13 @@ import (
 	"testing"
 	"time"
 
+	analytics "github.com/cauppo/analytics-service/internal/analytics"
 	"github.com/cauppo/analytics-service/internal/config"
 	"github.com/cauppo/analytics-service/internal/middleware"
 	analyticsrouter "github.com/cauppo/analytics-service/internal/router"
 )
+
+var _ analytics.OwnerAggregateRepository = fakeOwnerAggregateRepo{}
 
 func TestManagerAnalyticsOverview_AuthorizedRequest_ReturnsContractCompliantShape(t *testing.T) {
 	engine := newAnalyticsContractRouter(map[string]middleware.AuthClaims{
@@ -152,8 +155,58 @@ func newAnalyticsContractRouter(tokens map[string]middleware.AuthClaims) http.Ha
 	return analyticsrouter.New(
 		config.Config{},
 		"0.1.0",
-		analyticsrouter.Dependencies{TokenVerifier: fakeVerifier{tokens: tokens}},
+		analyticsrouter.Dependencies{
+			TokenVerifier:      fakeVerifier{tokens: tokens},
+			OwnerAggregateRepo: fakeOwnerAggregateRepo{capturedAt: time.Date(2026, time.April, 3, 16, 0, 0, 0, time.UTC)},
+		},
 	)
+}
+
+type fakeOwnerAggregateRepo struct {
+	capturedAt time.Time
+}
+
+func (repo fakeOwnerAggregateRepo) GetOrgOverview(_ context.Context, organizationID, date string) (analytics.OrgOverview, bool, error) {
+	if organizationID != "org-001" {
+		return analytics.OrgOverview{}, false, nil
+	}
+
+	return analytics.OrgOverview{
+		Date:              date,
+		OrganizationID:    organizationID,
+		TotalRestaurants:  2,
+		ActiveRestaurants: 2,
+		Aggregated: analytics.OrgAggregatedMetrics{
+			TodayRevenue:      3000.00,
+			TodayOrdersCount:  68,
+			TodayAverageOrder: 44.12,
+			ActiveOrdersCount: 5,
+			ServedOrdersCount: 61,
+			TotalStaff:        20,
+			RevenueTrend: []analytics.RevenueTrendPoint{
+				{Date: date, Revenue: 3000.00},
+			},
+		},
+		ByRestaurant: []analytics.RestaurantSummary{
+			{
+				RestaurantID:      "rest-001",
+				Name:              "North Branch",
+				TodayRevenue:      1750.00,
+				TodayOrdersCount:  40,
+				ActiveOrdersCount: 3,
+				AverageRating:     4.7,
+			},
+			{
+				RestaurantID:      "rest-002",
+				Name:              "South Branch",
+				TodayRevenue:      1250.00,
+				TodayOrdersCount:  28,
+				ActiveOrdersCount: 2,
+				AverageRating:     4.3,
+			},
+		},
+		CapturedAt: repo.capturedAt,
+	}, true, nil
 }
 
 func performAnalyticsRequest(engine http.Handler, method string, path string, token string) *httptest.ResponseRecorder {

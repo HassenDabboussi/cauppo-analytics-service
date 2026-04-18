@@ -1,7 +1,10 @@
 package handler
 
 import (
+	"math"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +25,19 @@ type managerOverviewResponse struct {
 	freshnessStatus   string
 	freshnessAsOf     time.Time
 	freshnessSource   string
+}
+
+type ownerOverviewSnapshot struct {
+	date              string
+	organizationID    string
+	totalRestaurants  int
+	activeRestaurants int
+	aggregated        analytics.OrgAggregatedMetrics
+	byRestaurant      []analytics.RestaurantSummary
+	freshnessStatus   string
+	freshnessAsOf     time.Time
+	freshnessSource   string
+	hasData           bool
 }
 
 func NewManagerAnalyticsOverview(liveRepo analytics.ManagerLiveRepository, rollupRepo analytics.ManagerRollupRepository) gin.HandlerFunc {
@@ -105,76 +121,62 @@ func NewOwnerAnalyticsOverview(aggregateRepo analytics.OwnerAggregateRepository)
 		}
 
 		now, today := resolveToday()
+		overview := loadOwnerOverview(c, aggregateRepo, claims.OrganizationID, today, now)
+		restaurantID := strings.TrimSpace(c.Query("restaurantId"))
 
-		var (
-			totalRestaurants  int
-			activeRestaurants int
-			aggregated        = gin.H{}
-			byRestaurant      = []map[string]any{}
-			freshnessAsOf     = now
-		)
-
-		if aggregateRepo != nil {
-			data, hasFresh, err := aggregateRepo.GetOrgOverview(c.Request.Context(), claims.OrganizationID, today)
-			if err == nil && hasFresh {
-				totalRestaurants = data.TotalRestaurants
-				activeRestaurants = data.ActiveRestaurants
-				if !data.CapturedAt.IsZero() {
-					freshnessAsOf = data.CapturedAt
-				}
-				aggregated = mapOrgAggregated(data.Aggregated)
-				byRestaurant = mapByRestaurant(data.ByRestaurant)
-			}
-		}
-
-		c.JSON(http.StatusOK, gin.H{
-			"date":              today,
-			"organizationId":    claims.OrganizationID,
-			"organizationName":  "",
-			"totalRestaurants":  totalRestaurants,
-			"activeRestaurants": activeRestaurants,
-			"aggregated":        aggregated,
-			"byRestaurant":      byRestaurant,
-			"freshness":         freshnessPayload(freshnessStatusFresh, freshnessAsOf, freshnessSourceRollup),
-		})
+		c.JSON(http.StatusOK, buildOwnerOverviewResponse(today, claims.OrganizationID, overview, restaurantID))
 	}
 }
 
-func OwnerAnalyticsStats(c *gin.Context) {
-	claims, ok := middleware.ClaimsFromContext(c)
-	if !ok {
-		apihttp.WriteError(c, http.StatusUnauthorized, "UNAUTHORIZED", "missing or invalid token")
-		return
+func NewOwnerAnalyticsStats(aggregateRepo analytics.OwnerAggregateRepository) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		claims, ok := middleware.ClaimsFromContext(c)
+		if !ok {
+			apihttp.WriteError(c, http.StatusUnauthorized, "UNAUTHORIZED", "missing or invalid token")
+			return
+		}
+
+		period, startDate, endDate, ok := resolveStatsRange(c)
+		if !ok {
+			return
+		}
+
+		now := time.Now().UTC()
+		overview := loadOwnerOverview(c, aggregateRepo, claims.OrganizationID, endDate, now)
+		restaurantID := strings.TrimSpace(c.Query("restaurantId"))
+
+		if restaurantID != "" {
+			c.JSON(http.StatusOK, buildOwnerRestaurantStatsResponse(period, startDate, endDate, restaurantID, overview))
+			return
+		}
+
+		c.JSON(http.StatusOK, buildOwnerAggregateStatsResponse(period, startDate, endDate, claims.OrganizationID, overview))
 	}
+}
 
-	period, startDate, endDate, ok := resolveStatsRange(c)
-	if !ok {
-		return
+func NewOwnerAnalyticsFeedbackGlobal(aggregateRepo analytics.OwnerAggregateRepository) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		claims, ok := middleware.ClaimsFromContext(c)
+		if !ok {
+			apihttp.WriteError(c, http.StatusUnauthorized, "UNAUTHORIZED", "missing or invalid token")
+			return
+		}
+
+		now, today := resolveToday()
+		overview := loadOwnerOverview(c, aggregateRepo, claims.OrganizationID, today, now)
+
+		c.JSON(http.StatusOK, buildOwnerFeedbackGlobalResponse(claims.OrganizationID, overview))
 	}
-
-	now := time.Now().UTC()
-
-	c.JSON(http.StatusOK, gin.H{
-		"period":                period,
-		"startDate":             startDate,
-		"endDate":               endDate,
-		"organizationId":        claims.OrganizationID,
-		"aggregated":            gin.H{},
-		"performanceHighlights": gin.H{},
-		"revenueTrend":          []map[string]any{},
-		"byRestaurant":          []map[string]any{},
-		"trends":                gin.H{},
-		"freshness":             freshnessPayload(freshnessStatusFresh, now, freshnessSourceRollup),
-	})
 }
 
 const (
-	dateLayout             = "2006-01-02"
-	freshnessStatusFresh   = "fresh"
-	freshnessStatusStale   = "stale"
-	freshnessSourceRedis   = "redis"
-	freshnessSourceReplica = "replica"
-	freshnessSourceRollup  = "rollup"
+	dateLayout                 = "2006-01-02"
+	freshnessStatusFresh       = "fresh"
+	freshnessStatusStale       = "stale"
+	freshnessStatusUnavailable = "unavailable"
+	freshnessSourceRedis       = "redis"
+	freshnessSourceReplica     = "replica"
+	freshnessSourceRollup      = "rollup"
 )
 
 var validStatsPeriods = map[string]int{
@@ -293,6 +295,46 @@ func loadManagerOverview(
 	return overview
 }
 
+func loadOwnerOverview(
+	c *gin.Context,
+	aggregateRepo analytics.OwnerAggregateRepository,
+	organizationID string,
+	date string,
+	now time.Time,
+) ownerOverviewSnapshot {
+	overview := ownerOverviewSnapshot{
+		date:            date,
+		organizationID:  organizationID,
+		byRestaurant:    []analytics.RestaurantSummary{},
+		freshnessStatus: freshnessStatusUnavailable,
+		freshnessAsOf:   now,
+		freshnessSource: freshnessSourceRollup,
+	}
+
+	if aggregateRepo == nil {
+		return overview
+	}
+
+	data, hasFresh, err := aggregateRepo.GetOrgOverview(c.Request.Context(), organizationID, date)
+	if err != nil || !hasFresh {
+		return overview
+	}
+
+	overview.date = firstNonEmptyDate(data.Date, date)
+	overview.organizationID = firstNonEmptyString(data.OrganizationID, organizationID)
+	overview.totalRestaurants = data.TotalRestaurants
+	overview.activeRestaurants = data.ActiveRestaurants
+	overview.aggregated = data.Aggregated
+	overview.byRestaurant = append([]analytics.RestaurantSummary(nil), data.ByRestaurant...)
+	overview.freshnessStatus = freshnessStatusFresh
+	overview.hasData = true
+	if !data.CapturedAt.IsZero() {
+		overview.freshnessAsOf = data.CapturedAt.UTC()
+	}
+
+	return overview
+}
+
 func buildManagerOverviewResponse(today string, restaurantID string, overview managerOverviewResponse) gin.H {
 	return gin.H{
 		"date":                   today,
@@ -306,6 +348,81 @@ func buildManagerOverviewResponse(today string, restaurantID string, overview ma
 		"recentOrders":           overview.recentOrders,
 		"popularItems":           overview.popularItems,
 		"freshness":              freshnessPayload(overview.freshnessStatus, overview.freshnessAsOf, overview.freshnessSource),
+	}
+}
+
+func buildOwnerOverviewResponse(today string, organizationID string, overview ownerOverviewSnapshot, restaurantID string) gin.H {
+	rows := filterRestaurantSummaries(overview.byRestaurant, restaurantID)
+
+	return gin.H{
+		"date":              today,
+		"organizationId":    firstNonEmptyString(overview.organizationID, organizationID),
+		"organizationName":  "",
+		"totalRestaurants":  overview.totalRestaurants,
+		"activeRestaurants": overview.activeRestaurants,
+		"aggregated":        mapOrgAggregated(overview.aggregated),
+		"byRestaurant":      mapByRestaurant(rows),
+		"freshness":         freshnessPayload(overview.freshnessStatus, overview.freshnessAsOf, overview.freshnessSource),
+	}
+}
+
+func buildOwnerAggregateStatsResponse(period string, startDate string, endDate string, organizationID string, overview ownerOverviewSnapshot) gin.H {
+	return gin.H{
+		"period":                period,
+		"startDate":             startDate,
+		"endDate":               endDate,
+		"organizationId":        firstNonEmptyString(overview.organizationID, organizationID),
+		"aggregated":            mapOwnerStatsAggregated(overview.aggregated),
+		"performanceHighlights": mapPerformanceHighlights(overview.byRestaurant),
+		"revenueTrend":          mapRevenueTrend(overview.aggregated.RevenueTrend),
+		"byRestaurant":          mapStatsByRestaurant(overview.byRestaurant),
+		"trends": gin.H{
+			"revenueChange":  0,
+			"ordersChange":   0,
+			"avgOrderChange": 0,
+		},
+		"freshness": freshnessPayload(overview.freshnessStatus, overview.freshnessAsOf, overview.freshnessSource),
+	}
+}
+
+func buildOwnerRestaurantStatsResponse(period string, startDate string, endDate string, restaurantID string, overview ownerOverviewSnapshot) gin.H {
+	summary, found := findRestaurantSummary(overview.byRestaurant, restaurantID)
+	freshnessStatus := overview.freshnessStatus
+	if !found {
+		freshnessStatus = freshnessStatusUnavailable
+	}
+
+	return gin.H{
+		"period":            period,
+		"startDate":         startDate,
+		"endDate":           endDate,
+		"restaurantId":      restaurantID,
+		"restaurantName":    summary.Name,
+		"summary":           mapOwnerRestaurantSummary(summary),
+		"revenueByDay":      mapRevenueByDay(overview.aggregated.RevenueTrend),
+		"ordersByStatus":    gin.H{"SERVED": 0, "CANCELLED": 0},
+		"topItems":          []map[string]any{},
+		"revenueByCategory": []map[string]any{},
+		"ordersByHour":      []map[string]any{},
+		"freshness":         freshnessPayload(freshnessStatus, overview.freshnessAsOf, overview.freshnessSource),
+	}
+}
+
+func buildOwnerFeedbackGlobalResponse(organizationID string, overview ownerOverviewSnapshot) gin.H {
+	ratingDistribution := buildRatingDistribution(overview.byRestaurant)
+	totalReviews := 0
+	for _, count := range ratingDistribution {
+		totalReviews += count
+	}
+
+	return gin.H{
+		"organizationId":     firstNonEmptyString(overview.organizationID, organizationID),
+		"organizationName":   "",
+		"averageRating":      calculateAverageRating(overview.byRestaurant),
+		"totalReviews":       totalReviews,
+		"ratingDistribution": ratingDistribution,
+		"restaurantRankings": mapFeedbackRankings(overview.byRestaurant),
+		"freshness":          freshnessPayload(overview.freshnessStatus, overview.freshnessAsOf, overview.freshnessSource),
 	}
 }
 
@@ -361,19 +478,14 @@ func mapPopularItems(items []analytics.LivePopularItem) []map[string]any {
 }
 
 func mapOrgAggregated(agg analytics.OrgAggregatedMetrics) gin.H {
-	trend := make([]map[string]any, 0, len(agg.RevenueTrend))
-	for _, pt := range agg.RevenueTrend {
-		trend = append(trend, map[string]any{"date": pt.Date, "revenue": pt.Revenue})
-	}
-
 	return gin.H{
-		"todayRevenue":      agg.TodayRevenue,
-		"todayOrdersCount":  agg.TodayOrdersCount,
-		"todayAverageOrder": agg.TodayAverageOrder,
-		"activeOrdersCount": agg.ActiveOrdersCount,
-		"servedOrdersCount": agg.ServedOrdersCount,
-		"totalStaff":        agg.TotalStaff,
-		"revenueTrend":      trend,
+		"todayRevenue":           agg.TodayRevenue,
+		"todayOrdersCount":       agg.TodayOrdersCount,
+		"todayAverageOrderValue": agg.TodayAverageOrder,
+		"activeOrdersCount":      agg.ActiveOrdersCount,
+		"servedOrdersCount":      agg.ServedOrdersCount,
+		"totalStaff":             agg.TotalStaff,
+		"revenueTrend":           mapRevenueTrend(agg.RevenueTrend),
 	}
 }
 
@@ -391,4 +503,217 @@ func mapByRestaurant(summaries []analytics.RestaurantSummary) []map[string]any {
 	}
 
 	return result
+}
+
+func mapOwnerStatsAggregated(agg analytics.OrgAggregatedMetrics) gin.H {
+	return gin.H{
+		"totalRevenue":      agg.TodayRevenue,
+		"totalOrders":       agg.TodayOrdersCount,
+		"averageOrderValue": agg.TodayAverageOrder,
+	}
+}
+
+func mapRevenueTrend(trend []analytics.RevenueTrendPoint) []map[string]any {
+	result := make([]map[string]any, 0, len(trend))
+	for _, point := range trend {
+		result = append(result, map[string]any{
+			"date":    point.Date,
+			"revenue": point.Revenue,
+		})
+	}
+
+	return result
+}
+
+func mapRevenueByDay(trend []analytics.RevenueTrendPoint) []map[string]any {
+	result := make([]map[string]any, 0, len(trend))
+	for _, point := range trend {
+		result = append(result, map[string]any{
+			"date":        point.Date,
+			"revenue":     point.Revenue,
+			"ordersCount": 0,
+		})
+	}
+
+	return result
+}
+
+func mapStatsByRestaurant(summaries []analytics.RestaurantSummary) []map[string]any {
+	result := make([]map[string]any, 0, len(summaries))
+	for _, summary := range summaries {
+		averageOrderValue := 0.0
+		if summary.TodayOrdersCount > 0 {
+			averageOrderValue = summary.TodayRevenue / float64(summary.TodayOrdersCount)
+		}
+
+		result = append(result, map[string]any{
+			"restaurantId":      summary.RestaurantID,
+			"name":              summary.Name,
+			"totalRevenue":      summary.TodayRevenue,
+			"totalOrders":       summary.TodayOrdersCount,
+			"averageOrderValue": averageOrderValue,
+		})
+	}
+
+	return result
+}
+
+func mapPerformanceHighlights(summaries []analytics.RestaurantSummary) gin.H {
+	if len(summaries) == 0 {
+		return gin.H{}
+	}
+
+	sorted := append([]analytics.RestaurantSummary(nil), summaries...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return sorted[i].TodayRevenue > sorted[j].TodayRevenue
+	})
+
+	highlights := gin.H{
+		"topPerformer": gin.H{
+			"restaurantId": sorted[0].RestaurantID,
+			"name":         sorted[0].Name,
+			"revenue":      sorted[0].TodayRevenue,
+			"growth":       0,
+		},
+	}
+
+	if len(sorted) > 1 {
+		last := sorted[len(sorted)-1]
+		highlights["bottomPerformer"] = gin.H{
+			"restaurantId": last.RestaurantID,
+			"name":         last.Name,
+			"revenue":      last.TodayRevenue,
+			"growth":       0,
+		}
+	}
+
+	return highlights
+}
+
+func mapOwnerRestaurantSummary(summary analytics.RestaurantSummary) gin.H {
+	averageOrderValue := 0.0
+	if summary.TodayOrdersCount > 0 {
+		averageOrderValue = summary.TodayRevenue / float64(summary.TodayOrdersCount)
+	}
+
+	return gin.H{
+		"totalRevenue":      summary.TodayRevenue,
+		"totalOrders":       summary.TodayOrdersCount,
+		"averageOrderValue": averageOrderValue,
+		"peakDay":           "",
+		"peakHour":          "",
+	}
+}
+
+func filterRestaurantSummaries(summaries []analytics.RestaurantSummary, restaurantID string) []analytics.RestaurantSummary {
+	if restaurantID == "" {
+		return summaries
+	}
+
+	filtered := make([]analytics.RestaurantSummary, 0, 1)
+	for _, summary := range summaries {
+		if summary.RestaurantID == restaurantID {
+			filtered = append(filtered, summary)
+		}
+	}
+
+	return filtered
+}
+
+func findRestaurantSummary(summaries []analytics.RestaurantSummary, restaurantID string) (analytics.RestaurantSummary, bool) {
+	for _, summary := range summaries {
+		if summary.RestaurantID == restaurantID {
+			return summary, true
+		}
+	}
+
+	return analytics.RestaurantSummary{}, false
+}
+
+func buildRatingDistribution(summaries []analytics.RestaurantSummary) map[string]int {
+	distribution := map[string]int{"1": 0, "2": 0, "3": 0, "4": 0, "5": 0}
+	for _, summary := range summaries {
+		if summary.AverageRating <= 0 {
+			continue
+		}
+
+		bucket := int(math.Round(summary.AverageRating))
+		if bucket < 1 {
+			bucket = 1
+		}
+		if bucket > 5 {
+			bucket = 5
+		}
+		distribution[strconv.Itoa(bucket)]++
+	}
+
+	return distribution
+}
+
+func calculateAverageRating(summaries []analytics.RestaurantSummary) float64 {
+	total := 0.0
+	count := 0
+	for _, summary := range summaries {
+		if summary.AverageRating <= 0 {
+			continue
+		}
+
+		total += summary.AverageRating
+		count++
+	}
+
+	if count == 0 {
+		return 0
+	}
+
+	return math.Round((total/float64(count))*10) / 10
+}
+
+func mapFeedbackRankings(summaries []analytics.RestaurantSummary) []map[string]any {
+	if len(summaries) == 0 {
+		return []map[string]any{}
+	}
+
+	sorted := append([]analytics.RestaurantSummary(nil), summaries...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return sorted[i].AverageRating > sorted[j].AverageRating
+	})
+
+	result := make([]map[string]any, 0, len(sorted))
+	for index, summary := range sorted {
+		trend := "STABLE"
+		if len(sorted) > 1 {
+			switch index {
+			case 0:
+				trend = "UP"
+			case len(sorted) - 1:
+				trend = "DOWN"
+			}
+		}
+
+		result = append(result, map[string]any{
+			"restaurantId": summary.RestaurantID,
+			"name":         summary.Name,
+			"rating":       summary.AverageRating,
+			"trend":        trend,
+		})
+	}
+
+	return result
+}
+
+func firstNonEmptyString(value string, fallback string) string {
+	if strings.TrimSpace(value) == "" {
+		return fallback
+	}
+
+	return value
+}
+
+func firstNonEmptyDate(value string, fallback string) string {
+	if strings.TrimSpace(value) == "" {
+		return fallback
+	}
+
+	return value
 }

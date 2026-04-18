@@ -1,6 +1,6 @@
 # Analytics Service ARCHITECTURE.md
-Version: 0.1.0
-Date: 2026-03-23
+Version: 0.1.1
+Date: 2026-04-03
 Language: Go
 Framework: Gin 1.12.0
 
@@ -14,6 +14,7 @@ analytics-service owns real-time manager KPIs, historical restaurant and organiz
 - Owner overview: PostgreSQL org-scoped aggregation across restaurants via `PgxOwnerAggregateRepository`, scoped by `organization_id` from JWT claims.
 - All four endpoints append a canonical `freshness` object — see §4.1.
 - Event consumers, live WebSocket stream (`/v1/manager/analytics/live`), and rollup persistence workers are not started from `cmd/server/main.go` yet.
+- Protected analytics routes intentionally trust only Zitadel-verifiable bearer tokens for the configured shared API project audience value minted by Zitadel when the client requests `urn:zitadel:iam:org:project:id:{projectId}:aud`. A locally signed user-service scoped token, a token minted for a service-local audience such as `user-service`, a token carrying only the logical alias `cauppo-api` when runtime is configured differently, or a token missing selected role/context claims is non-canonical for analytics-service and must be rejected as `401 invalid bearer token`.
 
 ## 2. Technology Stack
 | Component | Library/Version | Purpose |
@@ -78,6 +79,11 @@ analytics-service/
 
 ### Internal Endpoints (if any)
 No canonical internal REST endpoints are exposed by analytics-service in v0.1.
+
+### Authorization Claim Contract
+- Manager routes require `role=MANAGER` and restaurant scope from `restaurantId` or `contextId` with restaurant context.
+- Owner routes require `role=OWNER` and organization scope from `organizationId` or `contextId` with organization context.
+- analytics-service does not perform a request-path fallback lookup to user-service when those claims are absent. Missing audience, audience drift from the configured real project audience value, or missing scope claims is an auth-contract failure at issuance time, not an analytics read-path concern.
 
 ### §4.1 Freshness Contract
 Every analytics REST response (`/overview` and `/stats` for both manager and owner) appends a `freshness` object:
@@ -227,6 +233,6 @@ Every analytics REST response (`/overview` and `/stats` for both manager and own
 | REDIS_URL | Yes | Redis connection string for live counters |
 | RABBITMQ_URL | Yes | RabbitMQ broker connection string |
 | ZITADEL_ISSUER_URL | Yes | Zitadel OIDC issuer URL |
-| ZITADEL_AUDIENCE | Yes | Expected JWT audience |
+| ZITADEL_AUDIENCE | Yes | Expected real project audience value for the shared frontend bearer; configure the value Zitadel actually emits for the requested `urn:zitadel:iam:org:project:id:{projectId}:aud` scope rather than assuming the literal alias `cauppo-api` |
 | USER_SERVICE_INTERNAL_URL | Yes | Base URL for user-service internal endpoints |
 | ANALYTICS_LIVE_TTL_HOURS | Yes | TTL for live counter retention |
