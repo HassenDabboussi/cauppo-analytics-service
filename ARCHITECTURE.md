@@ -1,6 +1,6 @@
 # Analytics Service ARCHITECTURE.md
-Version: 0.1.1
-Date: 2026-04-03
+Version: 0.1.2
+Date: 2026-04-21
 Language: Go
 Framework: Gin 1.12.0
 
@@ -8,11 +8,11 @@ Framework: Gin 1.12.0
 analytics-service owns real-time manager KPIs, historical restaurant and organization rollups, and the manager-only live analytics stream. It does not own order, menu, feedback, or user authority, and it does not provide owner realtime sockets in v0.1. Its primary responsibilities are event ingestion, Redis live counters, and PostgreSQL rollup storage with a dedicated read path.
 
 ### Runtime Status (2025-07-26)
-- All four analytics REST endpoints are mounted and wired to real repository implementations: `GET /v1/manager/analytics/overview`, `GET /v1/manager/analytics/stats`, `GET /v1/owner/analytics/overview`, `GET /v1/owner/analytics/stats`.
+- All five documented analytics REST endpoints are mounted from the production router and wired to real repository implementations: `GET /v1/manager/analytics/overview`, `GET /v1/manager/analytics/stats`, `GET /v1/owner/analytics/overview`, `GET /v1/owner/analytics/stats`, and `GET /v1/owner/analytics/feedback/global`.
 - Manager overview: Redis-backed live counters (`RedisManagerLiveRepository`) with fallback to PostgreSQL daily rollup (`PgxManagerRollupRepository`) when Redis misses.
 - Manager stats: PostgreSQL period aggregates via `PgxManagerStatsRepository`, reporting actual replica sync timestamp in freshness metadata.
 - Owner overview: PostgreSQL org-scoped aggregation across restaurants via `PgxOwnerAggregateRepository`, scoped by `organization_id` from JWT claims.
-- All four endpoints append a canonical `freshness` object — see §4.1.
+- The four overview and stats endpoints append a canonical `freshness` object — see §4.1.
 - Event consumers, live WebSocket stream (`/v1/manager/analytics/live`), and rollup persistence workers are not started from `cmd/server/main.go` yet.
 - Protected analytics routes intentionally trust only Zitadel-verifiable bearer tokens for the configured shared API project audience value minted by Zitadel when the client requests `urn:zitadel:iam:org:project:id:{projectId}:aud`. A locally signed user-service scoped token, a token minted for a service-local audience such as `user-service`, a token carrying only the logical alias `cauppo-api` when runtime is configured differently, or a token missing selected role/context claims is non-canonical for analytics-service and must be rejected as `401 invalid bearer token`.
 
@@ -84,6 +84,11 @@ No canonical internal REST endpoints are exposed by analytics-service in v0.1.
 - Manager routes require `role=MANAGER` and restaurant scope from `restaurantId` or `contextId` with restaurant context.
 - Owner routes require `role=OWNER` and organization scope from `organizationId` or `contextId` with organization context.
 - analytics-service does not perform a request-path fallback lookup to user-service when those claims are absent. Missing audience, audience drift from the configured real project audience value, or missing scope claims is an auth-contract failure at issuance time, not an analytics read-path concern.
+
+### Sprint 17 Lane B Planning Notes
+- `GET /v1/owner/analytics/feedback/global` is a mounted owner REST surface in the production router. Sprint 17 planning keeps it REST-only and rollout-blocked for future active-role migration; this package does not authorize owner realtime expansion.
+- The manager live WebSocket remains a blocked migration seam. `docs/api-contracts.md` still documents JWT via query parameter or first message, while the approved active-role target requires a future, explicitly planned handshake carrier and cutover sequence after bearer verification plus user-service introspection.
+- `project_management/SYSTEM_ARCHITECTURE.md` and `docs/SRS.md` still describe owner comparison and per-restaurant analytics capability, but the service-local consumer surface authority for this planning lane remains `GET /v1/owner/analytics/overview`, `GET /v1/owner/analytics/stats`, and `GET /v1/owner/analytics/feedback/global` only. This wording mismatch remains blocked planning debt and does not authorize a separate owner endpoint or any owner live socket.
 
 ### §4.1 Freshness Contract
 Every analytics REST response (`/overview` and `/stats` for both manager and owner) appends a `freshness` object:
