@@ -44,8 +44,9 @@ func TestNoRoute_ReturnsCanonicalErrorEnvelope(t *testing.T) {
 	}
 
 	var apiError struct {
-		Code    string `json:"code"`
-		Message string `json:"message"`
+		Code    string            `json:"code"`
+		Message string            `json:"message"`
+		Details []json.RawMessage `json:"details"`
 	}
 	if err := json.Unmarshal(errorRaw, &apiError); err != nil {
 		t.Fatalf("decode error object: %v; body = %s", err, response.Body.String())
@@ -56,6 +57,12 @@ func TestNoRoute_ReturnsCanonicalErrorEnvelope(t *testing.T) {
 	}
 	if apiError.Message != "resource not found" {
 		t.Fatalf("error.message = %q, want %q", apiError.Message, "resource not found")
+	}
+	if apiError.Details == nil {
+		t.Fatalf("error.details is null or missing; body = %s", response.Body.String())
+	}
+	if len(apiError.Details) != 0 {
+		t.Fatalf("error.details length = %d, want %d; body = %s", len(apiError.Details), 0, response.Body.String())
 	}
 
 	traceID := decodeJSONStringField(t, payload, "traceId")

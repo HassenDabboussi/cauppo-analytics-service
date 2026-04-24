@@ -1,0 +1,42 @@
+{
+  "contractVersion": "0.1.0",
+  "service": "analytics-service",
+  "surface": "manager-live-websocket",
+  "route": "/v1/manager/analytics/live",
+  "runtimeGate": "proof-only",
+  "runtimeStatus": "legacy-only",
+  "carrier": {
+    "transport": "Sec-WebSocket-Protocol",
+    "selectedSubprotocol": "cauppo.ws.active-role.v1",
+    "requiredEntries": [
+      "cauppo.ws.active-role.v1",
+      "cauppo.bearer.<base64url-zitadel-bearer>",
+      "cauppo.active-role.<opaque-active-role-session-ref>",
+      "cauppo.ws.proof-only.v1"
+    ],
+    "queryParamBearerAllowed": false
+  },
+  "authorization": {
+    "allowedRole": "MANAGER",
+    "requiredContextType": "RESTAURANT",
+    "ownerRealtimeExcluded": true,
+    "failClosed": {
+      "missingActiveRoleContext": {
+        "httpStatus": 401,
+        "errorCode": "WEBSOCKET_AUTH_MISSING"
+      },
+      "activeRoleMismatch": {
+        "httpStatus": 403,
+        "errorCode": "WEBSOCKET_AUTH_MISMATCH"
+      },
+      "revokedActiveRole": {
+        "httpStatus": 401,
+        "errorCode": "WEBSOCKET_SESSION_REVOKED"
+      },
+      "ownerBearerOrResolvedOwnerRole": {
+        "httpStatus": 403,
+        "errorCode": "WEBSOCKET_OWNER_REALTIME_FORBIDDEN"
+      }
+    }
+  }
+}

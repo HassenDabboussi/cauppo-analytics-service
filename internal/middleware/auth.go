@@ -28,12 +28,15 @@ type TokenVerifier interface {
 }
 
 type AuthClaims struct {
-	UserID         string `json:"userId"`
-	Role           string `json:"role"`
-	RestaurantID   string `json:"restaurantId"`
-	OrganizationID string `json:"organizationId"`
-	ContextType    string `json:"contextType"`
-	ContextID      string `json:"contextId"`
+	UserID           string `json:"userId"`
+	Role             string `json:"role"`
+	RestaurantID     string `json:"restaurantId"`
+	OrganizationID   string `json:"organizationId"`
+	ContextType      string `json:"contextType"`
+	ContextID        string `json:"contextId"`
+	ZitadelSessionID string `json:"sid"`
+	ClientID         string `json:"client_id"`
+	AuthorizedParty  string `json:"azp"`
 	jwt.RegisteredClaims
 }
 
@@ -109,17 +112,21 @@ func JWTAuth(verifier TokenVerifier) gin.HandlerFunc {
 			return
 		}
 
-		c.Set(ContextKeyClaims, claims)
-		c.Set(ContextKeyUserID, claims.UserID)
-		c.Set(ContextKeyRole, claims.Role)
-		if claims.RestaurantID != "" {
-			c.Set(ContextKeyRestaurantID, claims.RestaurantID)
-		}
-		if claims.OrganizationID != "" {
-			c.Set(ContextKeyOrganizationID, claims.OrganizationID)
-		}
+		SetClaimsContext(c, claims)
 
 		c.Next()
+	}
+}
+
+func SetClaimsContext(c *gin.Context, claims AuthClaims) {
+	c.Set(ContextKeyClaims, claims)
+	c.Set(ContextKeyUserID, claims.UserID)
+	c.Set(ContextKeyRole, claims.Role)
+	if claims.RestaurantID != "" {
+		c.Set(ContextKeyRestaurantID, claims.RestaurantID)
+	}
+	if claims.OrganizationID != "" {
+		c.Set(ContextKeyOrganizationID, claims.OrganizationID)
 	}
 }
 
@@ -173,6 +180,8 @@ func (claims *AuthClaims) normalize() {
 	claims.UserID = firstNonEmpty(claims.UserID, claims.Subject)
 	claims.Role = strings.ToUpper(strings.TrimSpace(claims.Role))
 	claims.ContextType = strings.ToUpper(strings.TrimSpace(claims.ContextType))
+	claims.ZitadelSessionID = strings.TrimSpace(claims.ZitadelSessionID)
+	claims.ClientID = firstNonEmpty(claims.ClientID, claims.AuthorizedParty)
 
 	if claims.Role == RoleManager {
 		claims.RestaurantID = firstNonEmpty(claims.RestaurantID, claims.ContextID)

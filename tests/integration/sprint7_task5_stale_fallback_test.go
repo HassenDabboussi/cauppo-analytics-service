@@ -46,12 +46,13 @@ func TestManagerAnalyticsOverview_RedisUnavailable_FallsBackToRollupWithStaleSta
 	rollupUpdatedAt := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second)
 
 	engine := analyticsrouter.New(
-		config.Config{},
+		config.Config{ProofOnlyRESTActiveRoleEnabled: true},
 		"0.1.0",
 		analyticsrouter.Dependencies{
-			TokenVerifier:     fakeVerifier{tokens: map[string]middleware.AuthClaims{"manager-token": managerClaims("rest-001")}},
-			ManagerLiveRepo:   noDataLiveRepo{},
-			ManagerRollupRepo: fakeDailyRollupRepo{updatedAt: rollupUpdatedAt},
+			TokenVerifier:          fakeVerifier{tokens: map[string]middleware.AuthClaims{"manager-token": managerClaims("rest-001")}},
+			ActiveRoleIntrospector: fakeActiveRoleIntrospector{},
+			ManagerLiveRepo:        noDataLiveRepo{},
+			ManagerRollupRepo:      fakeDailyRollupRepo{updatedAt: rollupUpdatedAt},
 		},
 	)
 

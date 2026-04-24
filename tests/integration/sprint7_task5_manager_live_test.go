@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -109,11 +110,12 @@ func TestManagerAnalyticsOverview_LiveCountersAvailable_UsesRedisBackedFreshMetr
 
 func newAnalyticsIntegrationRouter(tokens map[string]middleware.AuthClaims, repo analytics.ManagerLiveRepository) http.Handler {
 	return analyticsrouter.New(
-		config.Config{},
+		config.Config{ProofOnlyRESTActiveRoleEnabled: true},
 		"0.1.0",
 		analyticsrouter.Dependencies{
-			TokenVerifier:   fakeVerifier{tokens: tokens},
-			ManagerLiveRepo: repo,
+			TokenVerifier:          fakeVerifier{tokens: tokens},
+			ActiveRoleIntrospector: fakeActiveRoleIntrospector{},
+			ManagerLiveRepo:        repo,
 		},
 	)
 }
@@ -122,12 +124,44 @@ func performAnalyticsRequest(engine http.Handler, method string, path string, to
 	request := httptest.NewRequest(method, path, nil)
 	if token != "" {
 		request.Header.Set("Authorization", "Bearer "+token)
+		request.Header.Set(middleware.ActiveRoleHeaderName, "proof-only-"+token)
 	}
 
 	response := httptest.NewRecorder()
 	engine.ServeHTTP(response, request)
 
 	return response
+}
+
+type fakeActiveRoleIntrospector struct{}
+
+func (fakeActiveRoleIntrospector) Introspect(_ context.Context, claims middleware.AuthClaims, activeRoleSessionRef string) (middleware.ActiveRoleSession, error) {
+	if strings.TrimSpace(activeRoleSessionRef) == "" {
+		return middleware.ActiveRoleSession{}, errors.New("missing active-role session")
+	}
+
+	if strings.Contains(strings.ToLower(activeRoleSessionRef), "revoked") {
+		return middleware.ActiveRoleSession{}, errors.New("revoked active-role session")
+	}
+
+	activeRole := middleware.ActiveRoleSession{
+		ActiveRoleSessionRef: activeRoleSessionRef,
+		Role:                 claims.Role,
+		SessionVersion:       1,
+	}
+
+	switch claims.Role {
+	case middleware.RoleManager:
+		activeRole.ContextType = "RESTAURANT"
+		activeRole.ContextID = claims.RestaurantID
+	case middleware.RoleOwner:
+		activeRole.ContextType = "ORGANIZATION"
+		activeRole.ContextID = claims.OrganizationID
+	default:
+		return middleware.ActiveRoleSession{}, errors.New("unsupported active-role")
+	}
+
+	return activeRole, nil
 }
 
 func managerClaims(restaurantID string) middleware.AuthClaims {

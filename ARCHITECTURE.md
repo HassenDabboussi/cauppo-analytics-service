@@ -13,7 +13,8 @@ analytics-service owns real-time manager KPIs, historical restaurant and organiz
 - Manager stats: PostgreSQL period aggregates via `PgxManagerStatsRepository`, reporting actual replica sync timestamp in freshness metadata.
 - Owner overview: PostgreSQL org-scoped aggregation across restaurants via `PgxOwnerAggregateRepository`, scoped by `organization_id` from JWT claims.
 - The four overview and stats endpoints append a canonical `freshness` object — see §4.1.
-- Event consumers, live WebSocket stream (`/v1/manager/analytics/live`), and rollup persistence workers are not started from `cmd/server/main.go` yet.
+- Event consumers and rollup persistence workers are not started from `cmd/server/main.go` yet.
+- The manager live WebSocket route exists only behind an explicit proof-only runtime gate. It is not mounted on the normal boot path while Sprint 18 live runtime remains `legacy-only`.
 - Protected analytics routes intentionally trust only Zitadel-verifiable bearer tokens for the configured shared API project audience value minted by Zitadel when the client requests `urn:zitadel:iam:org:project:id:{projectId}:aud`. A locally signed user-service scoped token, a token minted for a service-local audience such as `user-service`, a token carrying only the logical alias `cauppo-api` when runtime is configured differently, or a token missing selected role/context claims is non-canonical for analytics-service and must be rejected as `401 invalid bearer token`.
 
 ## 2. Technology Stack
@@ -87,7 +88,7 @@ No canonical internal REST endpoints are exposed by analytics-service in v0.1.
 
 ### Sprint 17 Lane B Planning Notes
 - `GET /v1/owner/analytics/feedback/global` is a mounted owner REST surface in the production router. Sprint 17 planning keeps it REST-only and rollout-blocked for future active-role migration; this package does not authorize owner realtime expansion.
-- The manager live WebSocket remains a blocked migration seam. `docs/api-contracts.md` still documents JWT via query parameter or first message, while the approved active-role target requires a future, explicitly planned handshake carrier and cutover sequence after bearer verification plus user-service introspection.
+- The manager live WebSocket remains a blocked migration seam on the normal boot path. Its shared-carrier handshake is available only when the explicit proof-only websocket gate is enabled; `docs/api-contracts.md` still documents JWT via query parameter or first message, while the approved active-role target requires a future, explicitly planned handshake carrier and cutover sequence after bearer verification plus user-service introspection.
 - `project_management/SYSTEM_ARCHITECTURE.md` and `docs/SRS.md` still describe owner comparison and per-restaurant analytics capability, but the service-local consumer surface authority for this planning lane remains `GET /v1/owner/analytics/overview`, `GET /v1/owner/analytics/stats`, and `GET /v1/owner/analytics/feedback/global` only. This wording mismatch remains blocked planning debt and does not authorize a separate owner endpoint or any owner live socket.
 
 ### §4.1 Freshness Contract
@@ -240,4 +241,5 @@ Every analytics REST response (`/overview` and `/stats` for both manager and own
 | ZITADEL_ISSUER_URL | Yes | Zitadel OIDC issuer URL |
 | ZITADEL_AUDIENCE | Yes | Expected real project audience value for the shared frontend bearer; configure the value Zitadel actually emits for the requested `urn:zitadel:iam:org:project:id:{projectId}:aud` scope rather than assuming the literal alias `cauppo-api` |
 | USER_SERVICE_INTERNAL_URL | Yes | Base URL for user-service internal endpoints |
+| ANALYTICS_SERVICE_PROOF_ONLY_ACTIVE_ROLE_WEBSOCKET_ENABLED | No | Proof-lane runtime gate for mounting `/v1/manager/analytics/live`; leave unset or `false` on the normal boot path while live runtime remains `legacy-only` |
 | ANALYTICS_LIVE_TTL_HOURS | Yes | TTL for live counter retention |

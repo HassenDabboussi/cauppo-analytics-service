@@ -33,11 +33,12 @@ func TestManagerAnalyticsStats_ReplicaLagExists_FreshnessReflectsReplicaTimestam
 	replicaAt := time.Now().UTC().Add(-3 * time.Minute).Truncate(time.Second)
 
 	engine := analyticsrouter.New(
-		config.Config{},
+		config.Config{ProofOnlyRESTActiveRoleEnabled: true},
 		"0.1.0",
 		analyticsrouter.Dependencies{
-			TokenVerifier:    fakeVerifier{tokens: map[string]middleware.AuthClaims{"manager-token": managerClaims("rest-001")}},
-			ManagerStatsRepo: fakeManagerStatsRepo{replicaAsOf: replicaAt},
+			TokenVerifier:          fakeVerifier{tokens: map[string]middleware.AuthClaims{"manager-token": managerClaims("rest-001")}},
+			ActiveRoleIntrospector: fakeActiveRoleIntrospector{},
+			ManagerStatsRepo:       fakeManagerStatsRepo{replicaAsOf: replicaAt},
 		},
 	)
 

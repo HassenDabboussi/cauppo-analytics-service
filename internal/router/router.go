@@ -15,7 +15,9 @@ import (
 	"github.com/cauppo/analytics-service/internal/db"
 	"github.com/cauppo/analytics-service/internal/handler"
 	apihttp "github.com/cauppo/analytics-service/internal/http"
+	"github.com/cauppo/analytics-service/internal/integrations/userservice"
 	"github.com/cauppo/analytics-service/internal/middleware"
+	analyticsws "github.com/cauppo/analytics-service/internal/websocket"
 	"github.com/gin-gonic/gin"
 	amqp "github.com/rabbitmq/amqp091-go"
 	redis "github.com/redis/go-redis/v9"
@@ -30,14 +32,15 @@ type RabbitMQStatusChecker interface {
 }
 
 type Dependencies struct {
-	Database           DatabasePinger
-	RedisClient        *redis.Client
-	RabbitMQ           RabbitMQStatusChecker
-	TokenVerifier      middleware.TokenVerifier
-	ManagerLiveRepo    analytics.ManagerLiveRepository
-	OwnerAggregateRepo analytics.OwnerAggregateRepository
-	ManagerRollupRepo  analytics.ManagerRollupRepository
-	ManagerStatsRepo   analytics.ManagerStatsRepository
+	Database               DatabasePinger
+	RedisClient            *redis.Client
+	RabbitMQ               RabbitMQStatusChecker
+	TokenVerifier          middleware.TokenVerifier
+	ActiveRoleIntrospector middleware.ActiveRoleIntrospector
+	ManagerLiveRepo        analytics.ManagerLiveRepository
+	OwnerAggregateRepo     analytics.OwnerAggregateRepository
+	ManagerRollupRepo      analytics.ManagerRollupRepository
+	ManagerStatsRepo       analytics.ManagerStatsRepository
 }
 
 // New constructs the analytics-service HTTP router.
@@ -57,11 +60,24 @@ func New(cfg config.Config, version string, overrides ...Dependencies) *gin.Engi
 	protected.Use(middleware.JWTAuth(deps.TokenVerifier))
 
 	manager := protected.Group("/v1/manager")
+	if cfg.ProofOnlyRESTActiveRoleEnabled {
+		manager.Use(middleware.ActiveRoleRESTAuth(deps.ActiveRoleIntrospector))
+	}
 	manager.Use(middleware.RequireRole(middleware.RoleManager))
 	manager.GET("/analytics/overview", handler.NewManagerAnalyticsOverview(deps.ManagerLiveRepo, deps.ManagerRollupRepo))
 	manager.GET("/analytics/stats", handler.NewManagerAnalyticsStats(deps.ManagerStatsRepo))
+	if cfg.ProofOnlyWebSocketActiveRoleEnabled {
+		engine.GET(
+			"/v1/manager/analytics/live",
+			middleware.ActiveRoleWebSocketAuth(deps.TokenVerifier, deps.ActiveRoleIntrospector),
+			analyticsws.NewManagerLiveHandler().Handle,
+		)
+	}
 
 	owner := protected.Group("/v1/owner")
+	if cfg.ProofOnlyRESTActiveRoleEnabled {
+		owner.Use(middleware.ActiveRoleRESTAuth(deps.ActiveRoleIntrospector))
+	}
 	owner.Use(middleware.RequireRole(middleware.RoleOwner))
 	owner.GET("/analytics/overview", handler.NewOwnerAnalyticsOverview(deps.OwnerAggregateRepo))
 	owner.GET("/analytics/stats", handler.NewOwnerAnalyticsStats(deps.OwnerAggregateRepo))
@@ -112,6 +128,15 @@ func resolveDependencies(cfg config.Config, overrides ...Dependencies) Dependenc
 			log.Printf("analytics-service: initialize JWT verifier: %v", err)
 		} else {
 			deps.TokenVerifier = verifier
+		}
+	}
+
+	if deps.ActiveRoleIntrospector == nil && strings.TrimSpace(cfg.UserServiceInternalURL) != "" {
+		client, err := userservice.NewActiveRoleIntrospectionClient(cfg.UserServiceInternalURL)
+		if err != nil {
+			log.Printf("analytics-service: initialize active-role introspection client: %v", err)
+		} else {
+			deps.ActiveRoleIntrospector = client
 		}
 	}
 

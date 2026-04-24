@@ -19,7 +19,7 @@ type ErrorEnvelope struct {
 type APIError struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
-	Details []any  `json:"details,omitempty"`
+	Details []any  `json:"details"`
 }
 
 func TraceID(c *gin.Context) string {
@@ -54,6 +54,7 @@ func WriteError(c *gin.Context, status int, code string, message string) {
 		Error: APIError{
 			Code:    code,
 			Message: message,
+			Details: make([]any, 0),
 		},
 		TraceID:   traceID,
 		Timestamp: time.Now().UTC().Format(time.RFC3339),

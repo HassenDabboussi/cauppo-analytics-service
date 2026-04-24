@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -152,14 +153,70 @@ type contractFreshness struct {
 }
 
 func newAnalyticsContractRouter(tokens map[string]middleware.AuthClaims) http.Handler {
+	return newAnalyticsContractRouterWithConfig(
+		config.Config{
+			ProofOnlyRESTActiveRoleEnabled:      true,
+			ProofOnlyWebSocketActiveRoleEnabled: true,
+		},
+		tokens,
+	)
+}
+
+func newAnalyticsContractRouterWithConfig(cfg config.Config, tokens map[string]middleware.AuthClaims) http.Handler {
 	return analyticsrouter.New(
-		config.Config{},
+		cfg,
 		"0.1.0",
 		analyticsrouter.Dependencies{
-			TokenVerifier:      fakeVerifier{tokens: tokens},
-			OwnerAggregateRepo: fakeOwnerAggregateRepo{capturedAt: time.Date(2026, time.April, 3, 16, 0, 0, 0, time.UTC)},
+			TokenVerifier:          fakeVerifier{tokens: tokens},
+			ActiveRoleIntrospector: fakeActiveRoleIntrospector{},
+			OwnerAggregateRepo:     fakeOwnerAggregateRepo{capturedAt: time.Date(2026, time.April, 3, 16, 0, 0, 0, time.UTC)},
 		},
 	)
+}
+
+type fakeActiveRoleIntrospector struct{}
+
+func (fakeActiveRoleIntrospector) Introspect(_ context.Context, claims middleware.AuthClaims, activeRoleSessionRef string) (middleware.ActiveRoleSession, error) {
+	if strings.TrimSpace(activeRoleSessionRef) == "" {
+		return middleware.ActiveRoleSession{}, errors.New("missing active-role session")
+	}
+
+	if strings.Contains(strings.ToLower(activeRoleSessionRef), "revoked") {
+		return middleware.ActiveRoleSession{}, errors.New("revoked active-role session")
+	}
+
+	activeRole := middleware.ActiveRoleSession{
+		ActiveRoleSessionRef: activeRoleSessionRef,
+		Role:                 claims.Role,
+		SessionVersion:       1,
+	}
+
+	if strings.Contains(strings.ToLower(activeRoleSessionRef), "role-mismatch-owner") {
+		activeRole.Role = middleware.RoleOwner
+		activeRole.ContextType = "ORGANIZATION"
+		activeRole.ContextID = "org-001"
+		return activeRole, nil
+	}
+
+	if strings.Contains(strings.ToLower(activeRoleSessionRef), "context-mismatch-rest-999") {
+		activeRole.Role = middleware.RoleManager
+		activeRole.ContextType = "RESTAURANT"
+		activeRole.ContextID = "rest-999"
+		return activeRole, nil
+	}
+
+	switch claims.Role {
+	case middleware.RoleManager:
+		activeRole.ContextType = "RESTAURANT"
+		activeRole.ContextID = claims.RestaurantID
+	case middleware.RoleOwner:
+		activeRole.ContextType = "ORGANIZATION"
+		activeRole.ContextID = claims.OrganizationID
+	default:
+		return middleware.ActiveRoleSession{}, errors.New("unsupported active-role")
+	}
+
+	return activeRole, nil
 }
 
 type fakeOwnerAggregateRepo struct {
@@ -213,6 +270,7 @@ func performAnalyticsRequest(engine http.Handler, method string, path string, to
 	request := httptest.NewRequest(method, path, nil)
 	if token != "" {
 		request.Header.Set("Authorization", "Bearer "+token)
+		request.Header.Set(middleware.ActiveRoleHeaderName, "proof-only-"+token)
 	}
 
 	response := httptest.NewRecorder()
@@ -250,7 +308,8 @@ func assertErrorResponseCode(t *testing.T, response *httptest.ResponseRecorder, 
 	}
 
 	var apiError struct {
-		Code string `json:"code"`
+		Code    string            `json:"code"`
+		Details []json.RawMessage `json:"details"`
 	}
 	if err := json.Unmarshal(errorRaw, &apiError); err != nil {
 		t.Fatalf("decode error object: %v; body = %s", err, response.Body.String())
@@ -258,6 +317,9 @@ func assertErrorResponseCode(t *testing.T, response *httptest.ResponseRecorder, 
 
 	if apiError.Code != wantCode {
 		t.Fatalf("error.code = %q, want %q; body = %s", apiError.Code, wantCode, response.Body.String())
+	}
+	if apiError.Details == nil {
+		t.Fatalf("error.details is null or missing; body = %s", response.Body.String())
 	}
 }
 
@@ -322,6 +384,8 @@ func managerClaims(restaurantID string) middleware.AuthClaims {
 	return middleware.AuthClaims{
 		UserID:       "manager-user-001",
 		Role:         middleware.RoleManager,
+		ContextType:  "RESTAURANT",
+		ContextID:    restaurantID,
 		RestaurantID: restaurantID,
 	}
 }
@@ -330,6 +394,8 @@ func ownerClaims(organizationID string) middleware.AuthClaims {
 	return middleware.AuthClaims{
 		UserID:         "owner-user-001",
 		Role:           middleware.RoleOwner,
+		ContextType:    "ORGANIZATION",
+		ContextID:      organizationID,
 		OrganizationID: organizationID,
 	}
 }

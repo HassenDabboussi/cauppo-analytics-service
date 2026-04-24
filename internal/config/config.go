@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -24,16 +25,19 @@ var allowedTestEnvProvenances = map[string]struct{}{
 
 // Config holds the runtime configuration required by analytics-service.
 type Config struct {
-	Port                    string
-	DatabaseURL             string
-	AnalyticsReadReplicaURL string
-	RedisURL                string
-	RabbitMQURL             string
-	ZitadelIssuer           string
-	ZitadelJWKSURL          string
-	JWTAudience             string
-	RedisOptions            *redis.Options
-	OptionalHeaders         amqp.Table
+	Port                                string
+	DatabaseURL                         string
+	AnalyticsReadReplicaURL             string
+	RedisURL                            string
+	RabbitMQURL                         string
+	ZitadelIssuer                       string
+	ZitadelJWKSURL                      string
+	JWTAudience                         string
+	UserServiceInternalURL              string
+	ProofOnlyRESTActiveRoleEnabled      bool
+	ProofOnlyWebSocketActiveRoleEnabled bool
+	RedisOptions                        *redis.Options
+	OptionalHeaders                     amqp.Table
 }
 
 // MissingEnvError reports any required environment variables that were not set.
@@ -64,6 +68,7 @@ func Load() (Config, error) {
 	readReplicaURL := requiredEnvForMode(&missing, environment, "ANALYTICS_READ_REPLICA_URL", "ANALYTICS_SERVICE_ANALYTICS_READ_REPLICA_URL")
 	redisURL := requiredEnvForMode(&missing, environment, "REDIS_URL", "ANALYTICS_SERVICE_REDIS_URL")
 	rabbitMQURL := requiredEnvForMode(&missing, environment, "RABBITMQ_URL", "ANALYTICS_SERVICE_RABBITMQ_URL")
+	userServiceInternalURL := requiredEnvForMode(&missing, environment, "USER_SERVICE_INTERNAL_URL", "ANALYTICS_SERVICE_USER_SERVICE_INTERNAL_URL")
 	zitadelIssuer := firstNonEmptyForMode(environment,
 		[]string{"ANALYTICS_SERVICE_ZITADEL_ISSUER", "ANALYTICS_SERVICE_ZITADEL_ISSUER_URL"},
 		[]string{"ZITADEL_ISSUER", "ZITADEL_ISSUER_URL"},
@@ -114,6 +119,10 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("parse RABBITMQ_URL: %w", err)
 	}
 
+	if _, err := url.ParseRequestURI(userServiceInternalURL); err != nil {
+		return Config{}, fmt.Errorf("parse USER_SERVICE_INTERNAL_URL: %w", err)
+	}
+
 	if _, err := url.ParseRequestURI(zitadelIssuer); err != nil {
 		return Config{}, fmt.Errorf("parse ZITADEL_ISSUER: %w", err)
 	}
@@ -122,29 +131,39 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("parse ZITADEL_JWKS_URL: %w", err)
 	}
 
+	proofOnlyRESTActiveRoleEnabled, err := optionalBoolEnv(
+		"ANALYTICS_SERVICE_PROOF_ONLY_ACTIVE_ROLE_REST_ENABLED",
+		"PROOF_ONLY_ACTIVE_ROLE_REST_ENABLED",
+	)
+	if err != nil {
+		return Config{}, err
+	}
+
+	proofOnlyWebSocketActiveRoleEnabled, err := optionalBoolEnv(
+		"ANALYTICS_SERVICE_PROOF_ONLY_ACTIVE_ROLE_WEBSOCKET_ENABLED",
+		"PROOF_ONLY_ACTIVE_ROLE_WEBSOCKET_ENABLED",
+	)
+	if err != nil {
+		return Config{}, err
+	}
+
 	return Config{
-		Port:                    port,
-		DatabaseURL:             databaseURL,
-		AnalyticsReadReplicaURL: readReplicaURL,
-		RedisURL:                redisURL,
-		RabbitMQURL:             rabbitMQURL,
-		ZitadelIssuer:           zitadelIssuer,
-		ZitadelJWKSURL:          zitadelJWKSURL,
-		JWTAudience:             jwtAudience,
-		RedisOptions:            redisOptions,
+		Port:                                port,
+		DatabaseURL:                         databaseURL,
+		AnalyticsReadReplicaURL:             readReplicaURL,
+		RedisURL:                            redisURL,
+		RabbitMQURL:                         rabbitMQURL,
+		UserServiceInternalURL:              userServiceInternalURL,
+		ZitadelIssuer:                       zitadelIssuer,
+		ZitadelJWKSURL:                      zitadelJWKSURL,
+		JWTAudience:                         jwtAudience,
+		RedisOptions:                        redisOptions,
+		ProofOnlyRESTActiveRoleEnabled:      proofOnlyRESTActiveRoleEnabled,
+		ProofOnlyWebSocketActiveRoleEnabled: proofOnlyWebSocketActiveRoleEnabled,
 		OptionalHeaders: amqp.Table{
 			"service": "analytics-service",
 		},
 	}, nil
-}
-
-func requiredEnv(missing *[]string, name string) string {
-	value := strings.TrimSpace(os.Getenv(name))
-	if value == "" {
-		*missing = append(*missing, name)
-	}
-
-	return value
 }
 
 func firstNonEmpty(names ...string) string {
@@ -155,6 +174,20 @@ func firstNonEmpty(names ...string) string {
 	}
 
 	return ""
+}
+
+func optionalBoolEnv(names ...string) (bool, error) {
+	rawValue := firstNonEmpty(names...)
+	if rawValue == "" {
+		return false, nil
+	}
+
+	value, err := strconv.ParseBool(rawValue)
+	if err != nil {
+		return false, fmt.Errorf("parse %s: %w", names[0], err)
+	}
+
+	return value, nil
 }
 
 func requiredEnvForMode(missing *[]string, environment string, runtimeName string, testAlias string) string {

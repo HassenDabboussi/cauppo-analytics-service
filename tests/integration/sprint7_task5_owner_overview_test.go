@@ -144,11 +144,12 @@ func TestOwnerAnalyticsOverview_DoesNotLeakCrossOrgData(t *testing.T) {
 
 func newOwnerAnalyticsIntegrationRouter(tokens map[string]middleware.AuthClaims, repo analytics.OwnerAggregateRepository) http.Handler {
 	return analyticsrouter.New(
-		config.Config{},
+		config.Config{ProofOnlyRESTActiveRoleEnabled: true},
 		"0.1.0",
 		analyticsrouter.Dependencies{
-			TokenVerifier:      fakeVerifier{tokens: tokens},
-			OwnerAggregateRepo: repo,
+			TokenVerifier:          fakeVerifier{tokens: tokens},
+			ActiveRoleIntrospector: fakeActiveRoleIntrospector{},
+			OwnerAggregateRepo:     repo,
 		},
 	)
 }
