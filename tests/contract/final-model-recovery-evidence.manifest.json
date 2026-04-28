@@ -1,0 +1,13 @@
+{
+  "kind": "cauppo-final-model-recovery-evidence-slice",
+  "serviceKey": "analyticsService",
+  "surfaceKeys": [
+    "GET /health",
+    "GET /v1/owner/analytics/overview",
+    "WS /v1/manager/analytics/live"
+  ],
+  "notes": [
+    "Analytics-service recovery evidence must prove that the approved operator recovery drill restores owner REST and manager live WebSocket readiness under the final active-role-only contract.",
+    "Post-recovery readiness stays fail-closed until the shared recovery manifest records both restored Zitadel state and analytics active-role authorization checks."
+  ]
+}

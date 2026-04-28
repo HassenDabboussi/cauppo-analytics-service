@@ -197,10 +197,6 @@ func (claims AuthClaims) validateRequired() error {
 		return errors.New("missing subject claim")
 	}
 
-	if strings.TrimSpace(claims.Role) == "" {
-		return errors.New("missing role claim")
-	}
-
 	return nil
 }
 

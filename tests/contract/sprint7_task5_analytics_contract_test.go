@@ -176,13 +176,46 @@ func newAnalyticsContractRouterWithConfig(cfg config.Config, tokens map[string]m
 
 type fakeActiveRoleIntrospector struct{}
 
+type fakeRevokedActiveRoleError struct{}
+
+func (fakeRevokedActiveRoleError) Error() string {
+	return "active-role session no longer active"
+}
+
+func (fakeRevokedActiveRoleError) Unwrap() error {
+	return middleware.ErrActiveRoleRevoked
+}
+
 func (fakeActiveRoleIntrospector) Introspect(_ context.Context, claims middleware.AuthClaims, activeRoleSessionRef string) (middleware.ActiveRoleSession, error) {
+	finalSessions := map[string]middleware.ActiveRoleSession{
+		"analytics-session-ref-manager-final": {
+			ActiveRoleSessionRef: "analytics-session-ref-manager-final",
+			Role:                 middleware.RoleManager,
+			ContextType:          "RESTAURANT",
+			ContextID:            "rest-001",
+			SessionVersion:       1,
+		},
+		"analytics-session-ref-owner-final": {
+			ActiveRoleSessionRef: "analytics-session-ref-owner-final",
+			Role:                 middleware.RoleOwner,
+			ContextType:          "ORGANIZATION",
+			ContextID:            "org-001",
+			SessionVersion:       1,
+		},
+	}
 	if strings.TrimSpace(activeRoleSessionRef) == "" {
 		return middleware.ActiveRoleSession{}, errors.New("missing active-role session")
 	}
 
+	if strings.TrimSpace(activeRoleSessionRef) == "analytics-session-ref-manager-final-terminated" {
+		return middleware.ActiveRoleSession{}, fakeRevokedActiveRoleError{}
+	}
+
 	if strings.Contains(strings.ToLower(activeRoleSessionRef), "revoked") {
 		return middleware.ActiveRoleSession{}, errors.New("revoked active-role session")
+	}
+	if session, ok := finalSessions[strings.TrimSpace(activeRoleSessionRef)]; ok {
+		return session, nil
 	}
 
 	activeRole := middleware.ActiveRoleSession{

@@ -91,6 +91,8 @@ func main() {
 		ManagerStatsRepo:   managerStatsRepo,
 	}
 
+	cfg.ProofOnlyRESTActiveRoleEnabled = true
+
 	server := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           router.New(cfg, serviceVersion, deps),

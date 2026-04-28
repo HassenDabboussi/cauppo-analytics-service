@@ -1,0 +1,52 @@
+{
+  "contractVersion": "0.1.0",
+  "service": "analytics-service",
+  "runtimeStatus": "active-role-only",
+  "surfaces": [
+    {
+      "type": "rest",
+      "routes": [
+        "/v1/manager/analytics/overview",
+        "/v1/owner/analytics/overview"
+      ],
+      "carrier": {
+        "authorizationHeader": "Bearer <zitadel-bearer>",
+        "activeRoleHeader": "X-Cauppo-Active-Role: <opaque-active-role-session-ref>"
+      },
+      "selectedRoleInBearerFallback": false,
+      "failClosed": {
+        "missingActiveRoleHeader": {
+          "httpStatus": 401,
+          "errorCode": "UNAUTHORIZED"
+        },
+        "activeRoleMismatch": {
+          "httpStatus": 403,
+          "errorCode": "AUTH_MISMATCH"
+        }
+      }
+    },
+    {
+      "type": "websocket",
+      "route": "/v1/manager/analytics/live",
+      "carrier": {
+        "transport": "Sec-WebSocket-Protocol",
+        "requiredEntries": [
+          "cauppo.ws.active-role.v1",
+          "cauppo.bearer.<base64url-zitadel-bearer>",
+          "cauppo.active-role.<opaque-active-role-session-ref>"
+        ]
+      },
+      "selectedRoleInBearerFallback": false,
+      "failClosed": {
+        "missingSharedCarrier": {
+          "httpStatus": 401,
+          "errorCode": "WEBSOCKET_AUTH_MISSING"
+        },
+        "activeRoleMismatch": {
+          "httpStatus": 403,
+          "errorCode": "WEBSOCKET_AUTH_MISMATCH"
+        }
+      }
+    }
+  ]
+}

@@ -159,3 +159,11 @@ func analyticsCarrierProtocols(token string, activeRoleSessionRef string) []stri
 		analyticsActiveRoleWebSocketProofOnlyProtocol,
 	}
 }
+
+func analyticsLiveDualCarrierProtocols(token string, activeRoleSessionRef string) []string {
+	return []string{
+		analyticsActiveRoleWebSocketProtocol,
+		analyticsBearerProtocolPrefix + base64.RawURLEncoding.EncodeToString([]byte(token)),
+		analyticsSessionProtocolPrefix + activeRoleSessionRef,
+	}
+}

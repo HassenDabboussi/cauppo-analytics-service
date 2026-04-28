@@ -6,22 +6,8 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/cauppo/analytics-service/internal/config"
 	"github.com/cauppo/analytics-service/internal/middleware"
 )
-
-func TestSprint18Task7ManagerLiveRouteIsProofOnlyRuntimeGated(t *testing.T) {
-	t.Parallel()
-
-	engine := newAnalyticsContractRouterWithConfig(config.Config{}, map[string]middleware.AuthClaims{
-		"analytics-manager-token": managerClaims("rest-001"),
-	})
-
-	response := performAnalyticsRequest(engine, http.MethodGet, "/v1/manager/analytics/live", "analytics-manager-token")
-	if response.Code != http.StatusNotFound {
-		t.Fatalf("status = %d, want %d", response.Code, http.StatusNotFound)
-	}
-}
 
 func TestSprint18Task7ManagerLiveHandshakeFailsClosedOnActiveRoleMismatch(t *testing.T) {
 	t.Parallel()

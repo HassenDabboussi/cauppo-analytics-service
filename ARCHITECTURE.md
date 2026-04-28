@@ -1,21 +1,21 @@
 # Analytics Service ARCHITECTURE.md
-Version: 0.1.2
-Date: 2026-04-21
+Version: 0.1.4
+Date: 2026-04-25
 Language: Go
 Framework: Gin 1.12.0
 
 ## 1. Service Responsibility
 analytics-service owns real-time manager KPIs, historical restaurant and organization rollups, and the manager-only live analytics stream. It does not own order, menu, feedback, or user authority, and it does not provide owner realtime sockets in v0.1. Its primary responsibilities are event ingestion, Redis live counters, and PostgreSQL rollup storage with a dedicated read path.
 
-### Runtime Status (2025-07-26)
+### Runtime Status (2026-04-25)
 - All five documented analytics REST endpoints are mounted from the production router and wired to real repository implementations: `GET /v1/manager/analytics/overview`, `GET /v1/manager/analytics/stats`, `GET /v1/owner/analytics/overview`, `GET /v1/owner/analytics/stats`, and `GET /v1/owner/analytics/feedback/global`.
 - Manager overview: Redis-backed live counters (`RedisManagerLiveRepository`) with fallback to PostgreSQL daily rollup (`PgxManagerRollupRepository`) when Redis misses.
 - Manager stats: PostgreSQL period aggregates via `PgxManagerStatsRepository`, reporting actual replica sync timestamp in freshness metadata.
-- Owner overview: PostgreSQL org-scoped aggregation across restaurants via `PgxOwnerAggregateRepository`, scoped by `organization_id` from JWT claims.
+- Owner overview: PostgreSQL org-scoped aggregation across restaurants via `PgxOwnerAggregateRepository`, scoped by the active-role introspection result for the OWNER organization context; raw JWT claims remain identity inputs, not the final authorization authority.
 - The four overview and stats endpoints append a canonical `freshness` object — see §4.1.
 - Event consumers and rollup persistence workers are not started from `cmd/server/main.go` yet.
-- The manager live WebSocket route exists only behind an explicit proof-only runtime gate. It is not mounted on the normal boot path while Sprint 18 live runtime remains `legacy-only`.
-- Protected analytics routes intentionally trust only Zitadel-verifiable bearer tokens for the configured shared API project audience value minted by Zitadel when the client requests `urn:zitadel:iam:org:project:id:{projectId}:aud`. A locally signed user-service scoped token, a token minted for a service-local audience such as `user-service`, a token carrying only the logical alias `cauppo-api` when runtime is configured differently, or a token missing selected role/context claims is non-canonical for analytics-service and must be rejected as `401 invalid bearer token`.
+- The manager live WebSocket route is part of the live `active-role-only` runtime. The handshake uses the shared browser-compatible WebSocket carrier, admits `MANAGER` only, and requires bearer verification plus user-service active-role introspection before subscription begins.
+- Protected analytics routes intentionally trust only Zitadel-verifiable bearer tokens for the configured shared API project audience value minted by Zitadel when the client requests `urn:zitadel:iam:org:project:id:{projectId}:aud`. A locally signed user-service scoped token, a token minted for a service-local audience such as `user-service`, a token carrying only the logical alias `cauppo-api` when runtime is configured differently, or a protected request missing valid active-role context is non-canonical for analytics-service and must be rejected.
 
 ## 2. Technology Stack
 | Component | Library/Version | Purpose |
@@ -82,14 +82,15 @@ analytics-service/
 No canonical internal REST endpoints are exposed by analytics-service in v0.1.
 
 ### Authorization Claim Contract
-- Manager routes require `role=MANAGER` and restaurant scope from `restaurantId` or `contextId` with restaurant context.
-- Owner routes require `role=OWNER` and organization scope from `organizationId` or `contextId` with organization context.
-- analytics-service does not perform a request-path fallback lookup to user-service when those claims are absent. Missing audience, audience drift from the configured real project audience value, or missing scope claims is an auth-contract failure at issuance time, not an analytics read-path concern.
+- Protected analytics REST routes and the manager live WebSocket are `active-role-only` surfaces. The service first verifies the Zitadel bearer locally against the configured issuer, JWKS, and shared API audience, then resolves the selected business context through `POST /internal/v1/auth/active-role/introspect` on user-service using `X-Cauppo-Active-Role`.
+- Manager routes require an introspection result with `role=MANAGER`, `contextType=restaurant`, and a canonical restaurant context identifier. The resolved restaurant context is the only authority for request scoping.
+- Owner routes require an introspection result with `role=OWNER`, `contextType=organization`, and a canonical organization context identifier. The resolved organization context is the only authority for owner aggregates.
+- Raw bearer claims remain identity inputs only for the `(iss, sub, sid, client_id)` binding check enforced by user-service introspection. A missing or mismatched active-role session, scope drift, audience drift, or legacy claim-only request is an authorization failure and must be rejected without local fallback.
 
-### Sprint 17 Lane B Planning Notes
-- `GET /v1/owner/analytics/feedback/global` is a mounted owner REST surface in the production router. Sprint 17 planning keeps it REST-only and rollout-blocked for future active-role migration; this package does not authorize owner realtime expansion.
-- The manager live WebSocket remains a blocked migration seam on the normal boot path. Its shared-carrier handshake is available only when the explicit proof-only websocket gate is enabled; `docs/api-contracts.md` still documents JWT via query parameter or first message, while the approved active-role target requires a future, explicitly planned handshake carrier and cutover sequence after bearer verification plus user-service introspection.
-- `project_management/SYSTEM_ARCHITECTURE.md` and `docs/SRS.md` still describe owner comparison and per-restaurant analytics capability, but the service-local consumer surface authority for this planning lane remains `GET /v1/owner/analytics/overview`, `GET /v1/owner/analytics/stats`, and `GET /v1/owner/analytics/feedback/global` only. This wording mismatch remains blocked planning debt and does not authorize a separate owner endpoint or any owner live socket.
+### Realtime Contract Notes
+- `GET /v1/owner/analytics/feedback/global` is a live owner REST surface in the production router. It follows the same `active-role-only` bearer-plus-introspection contract as `/v1/owner/analytics/overview` and `/v1/owner/analytics/stats`, and it does not authorize any owner realtime expansion.
+- The manager live WebSocket is now a live `active-role-only` surface on the normal boot path. Browser clients must use the shared active-role handshake carrier; query-parameter JWT transport, first-message auth bootstrapping, and proof-only websocket gates are non-canonical.
+- The live owner analytics contract is organization-scoped REST only: `GET /v1/owner/analytics/overview`, `GET /v1/owner/analytics/stats`, and `GET /v1/owner/analytics/feedback/global`. Older wording about owner comparison or by-restaurant analytics is stale seed-doc debt and does not authorize a separate owner endpoint, per-restaurant owner drilldown surface, or any owner live socket in v0.1.
 
 ### §4.1 Freshness Contract
 Every analytics REST response (`/overview` and `/stats` for both manager and owner) appends a `freshness` object:
@@ -189,7 +190,8 @@ Every analytics REST response (`/overview` and `/stats` for both manager and own
 ### Upstream (services this service calls)
 | Service | Purpose | Contract Location |
 |---|---|---|
-| user-service | Resolve restaurant-to-organization mappings for owner aggregation | project_management/SYSTEM_ARCHITECTURE.md §2.4 |
+| user-service | `POST /internal/v1/auth/active-role/introspect` for protected REST and manager live WebSocket authorization after local bearer verification | project_management/SYSTEM_ARCHITECTURE.md §2.3.1, §3.1.2 |
+| user-service | `POST /internal/v1/organizations/restaurants:batch-resolve` for restaurant-to-organization mapping in owner aggregation and repair flows | project_management/SYSTEM_ARCHITECTURE.md §2.4, §3.1 |
 
 ### Downstream (services that call this service)
 | Service | Via | Purpose |
@@ -241,5 +243,4 @@ Every analytics REST response (`/overview` and `/stats` for both manager and own
 | ZITADEL_ISSUER_URL | Yes | Zitadel OIDC issuer URL |
 | ZITADEL_AUDIENCE | Yes | Expected real project audience value for the shared frontend bearer; configure the value Zitadel actually emits for the requested `urn:zitadel:iam:org:project:id:{projectId}:aud` scope rather than assuming the literal alias `cauppo-api` |
 | USER_SERVICE_INTERNAL_URL | Yes | Base URL for user-service internal endpoints |
-| ANALYTICS_SERVICE_PROOF_ONLY_ACTIVE_ROLE_WEBSOCKET_ENABLED | No | Proof-lane runtime gate for mounting `/v1/manager/analytics/live`; leave unset or `false` on the normal boot path while live runtime remains `legacy-only` |
 | ANALYTICS_LIVE_TTL_HOURS | Yes | TTL for live counter retention |

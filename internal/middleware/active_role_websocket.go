@@ -23,11 +23,16 @@ type activeRoleWebSocketCarrier struct {
 	selectedSubprotocol  string
 }
 
-func ActiveRoleWebSocketAuth(verifier TokenVerifier, introspector ActiveRoleIntrospector) gin.HandlerFunc {
+func ActiveRoleWebSocketAuth(verifier TokenVerifier, introspector ActiveRoleIntrospector, proofOnlyRequired bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		carrier, ok := parseActiveRoleWebSocketCarrier(c.GetHeader("Sec-WebSocket-Protocol"))
+		carrier, ok := parseActiveRoleWebSocketCarrier(c.GetHeader("Sec-WebSocket-Protocol"), proofOnlyRequired)
 		if !ok {
 			apihttp.WriteError(c, 401, "WEBSOCKET_AUTH_MISSING", "missing shared websocket carrier")
+			return
+		}
+
+		if carrier.token != strings.TrimSpace(carrier.token) {
+			apihttp.WriteError(c, 403, "WEBSOCKET_AUTH_MISMATCH", "bearer carrier mismatch")
 			return
 		}
 
@@ -43,15 +48,6 @@ func ActiveRoleWebSocketAuth(verifier TokenVerifier, introspector ActiveRoleIntr
 		}
 
 		claims.normalize()
-		if claims.Role == RoleOwner {
-			apihttp.WriteError(c, 403, "WEBSOCKET_OWNER_REALTIME_FORBIDDEN", "owner realtime remains excluded")
-			return
-		}
-
-		if claims.Role != RoleManager || strings.TrimSpace(claims.RestaurantID) == "" {
-			apihttp.WriteError(c, 403, "WEBSOCKET_AUTH_MISMATCH", "manager restaurant scope required")
-			return
-		}
 
 		if strings.Contains(strings.ToLower(carrier.activeRoleSessionRef), "revoked") {
 			apihttp.WriteError(c, 401, "WEBSOCKET_SESSION_REVOKED", "active-role session revoked")
@@ -65,7 +61,7 @@ func ActiveRoleWebSocketAuth(verifier TokenVerifier, introspector ActiveRoleIntr
 
 		activeRole, err := introspector.Introspect(c.Request.Context(), claims, carrier.activeRoleSessionRef)
 		if err != nil {
-			if strings.Contains(strings.ToLower(err.Error()), "revoked") {
+			if isActiveRoleRevoked(err) || strings.Contains(strings.ToLower(err.Error()), "revoked") {
 				apihttp.WriteError(c, 401, "WEBSOCKET_SESSION_REVOKED", "active-role session revoked")
 				return
 			}
@@ -80,14 +76,29 @@ func ActiveRoleWebSocketAuth(verifier TokenVerifier, introspector ActiveRoleIntr
 			return
 		}
 
+		if resolvedClaims.Role == RoleOwner {
+			apihttp.WriteError(c, 403, "WEBSOCKET_OWNER_REALTIME_FORBIDDEN", "owner realtime remains excluded")
+			return
+		}
+
+		if resolvedClaims.Role != RoleManager || strings.TrimSpace(resolvedClaims.RestaurantID) == "" {
+			apihttp.WriteError(c, 403, "WEBSOCKET_AUTH_MISMATCH", "manager restaurant scope required")
+			return
+		}
+
+		resolvedSessionRef := strings.TrimSpace(activeRole.ActiveRoleSessionRef)
+		if resolvedSessionRef == "" {
+			resolvedSessionRef = carrier.activeRoleSessionRef
+		}
+
 		SetClaimsContext(c, resolvedClaims)
-		c.Set(ContextKeyActiveRoleSessionRef, activeRole.ActiveRoleSessionRef)
+		c.Set(ContextKeyActiveRoleSessionRef, resolvedSessionRef)
 		c.Set(ActiveRoleWebSocketProtocol, carrier.selectedSubprotocol)
 		c.Next()
 	}
 }
 
-func parseActiveRoleWebSocketCarrier(header string) (activeRoleWebSocketCarrier, bool) {
+func parseActiveRoleWebSocketCarrier(header string, proofOnlyRequired bool) (activeRoleWebSocketCarrier, bool) {
 	var carrier activeRoleWebSocketCarrier
 
 	for _, rawPart := range strings.Split(header, ",") {
@@ -109,7 +120,11 @@ func parseActiveRoleWebSocketCarrier(header string) (activeRoleWebSocketCarrier,
 		}
 	}
 
-	if carrier.selectedSubprotocol != ActiveRoleWebSocketProtocol || !carrier.proofOnly {
+	if carrier.selectedSubprotocol != ActiveRoleWebSocketProtocol {
+		return activeRoleWebSocketCarrier{}, false
+	}
+
+	if proofOnlyRequired && !carrier.proofOnly {
 		return activeRoleWebSocketCarrier{}, false
 	}
 

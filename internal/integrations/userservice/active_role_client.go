@@ -45,21 +45,32 @@ func NewActiveRoleIntrospectionClient(baseURL string) (*ActiveRoleIntrospectionC
 }
 
 func (client *ActiveRoleIntrospectionClient) Introspect(ctx context.Context, claims middleware.AuthClaims, activeRoleSessionRef string) (middleware.ActiveRoleSession, error) {
-	if strings.TrimSpace(claims.Issuer) == "" || strings.TrimSpace(claims.UserID) == "" || strings.TrimSpace(claims.ZitadelSessionID) == "" || strings.TrimSpace(claims.ClientID) == "" {
+	issuer := strings.TrimSpace(claims.Issuer)
+	subject := strings.TrimSpace(claims.UserID)
+	zitadelSessionID := strings.TrimSpace(claims.ZitadelSessionID)
+	clientID := strings.TrimSpace(claims.ClientID)
+
+	if issuer == "" || subject == "" {
 		return middleware.ActiveRoleSession{}, errors.New("missing verified bearer tuple for active-role introspection")
 	}
 
-	body, err := json.Marshal(struct {
+	hasCompleteTuple := zitadelSessionID != "" && clientID != ""
+
+	requestPayload := struct {
 		Issuer           string `json:"issuer"`
 		Subject          string `json:"subject"`
-		ZitadelSessionID string `json:"zitadelSessionId"`
-		ClientID         string `json:"clientId"`
+		ZitadelSessionID string `json:"zitadelSessionId,omitempty"`
+		ClientID         string `json:"clientId,omitempty"`
 	}{
-		Issuer:           claims.Issuer,
-		Subject:          claims.UserID,
-		ZitadelSessionID: claims.ZitadelSessionID,
-		ClientID:         claims.ClientID,
-	})
+		Issuer:  issuer,
+		Subject: subject,
+	}
+	if hasCompleteTuple {
+		requestPayload.ZitadelSessionID = zitadelSessionID
+		requestPayload.ClientID = clientID
+	}
+
+	body, err := json.Marshal(requestPayload)
 	if err != nil {
 		return middleware.ActiveRoleSession{}, fmt.Errorf("marshal active-role introspection request: %w", err)
 	}
@@ -90,7 +101,7 @@ func (client *ActiveRoleIntrospectionClient) Introspect(ctx context.Context, cla
 		return middleware.ActiveRoleSession{}, fmt.Errorf("active-role introspection rejected with status %d: %s", response.StatusCode, strings.TrimSpace(string(body)))
 	}
 
-	var payload struct {
+	var responsePayload struct {
 		ActiveRoleSessionRef string    `json:"activeRoleSessionRef"`
 		RoleID               string    `json:"roleId"`
 		Role                 string    `json:"role"`
@@ -101,19 +112,19 @@ func (client *ActiveRoleIntrospectionClient) Introspect(ctx context.Context, cla
 		IdleExpiresAt        time.Time `json:"idleExpiresAt"`
 		AbsoluteExpiresAt    time.Time `json:"absoluteExpiresAt"`
 	}
-	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
+	if err := json.NewDecoder(response.Body).Decode(&responsePayload); err != nil {
 		return middleware.ActiveRoleSession{}, fmt.Errorf("decode active-role introspection response: %w", err)
 	}
 
 	return middleware.ActiveRoleSession{
-		ActiveRoleSessionRef: payload.ActiveRoleSessionRef,
-		RoleID:               payload.RoleID,
-		Role:                 payload.Role,
-		ContextID:            payload.ContextID,
-		ContextType:          payload.ContextType,
-		ContextName:          payload.ContextName,
-		SessionVersion:       payload.SessionVersion,
-		IdleExpiresAt:        payload.IdleExpiresAt,
-		AbsoluteExpiresAt:    payload.AbsoluteExpiresAt,
+		ActiveRoleSessionRef: responsePayload.ActiveRoleSessionRef,
+		RoleID:               responsePayload.RoleID,
+		Role:                 responsePayload.Role,
+		ContextID:            responsePayload.ContextID,
+		ContextType:          responsePayload.ContextType,
+		ContextName:          responsePayload.ContextName,
+		SessionVersion:       responsePayload.SessionVersion,
+		IdleExpiresAt:        responsePayload.IdleExpiresAt,
+		AbsoluteExpiresAt:    responsePayload.AbsoluteExpiresAt,
 	}, nil
 }

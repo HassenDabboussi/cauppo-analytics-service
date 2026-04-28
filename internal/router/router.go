@@ -58,26 +58,24 @@ func New(cfg config.Config, version string, overrides ...Dependencies) *gin.Engi
 
 	protected := engine.Group("/")
 	protected.Use(middleware.JWTAuth(deps.TokenVerifier))
+	restActiveRoleMiddleware := middleware.ActiveRoleRESTDualModeAuth(deps.ActiveRoleIntrospector)
+	if cfg.ProofOnlyRESTActiveRoleEnabled {
+		restActiveRoleMiddleware = middleware.ActiveRoleRESTAuth(deps.ActiveRoleIntrospector)
+	}
 
 	manager := protected.Group("/v1/manager")
-	if cfg.ProofOnlyRESTActiveRoleEnabled {
-		manager.Use(middleware.ActiveRoleRESTAuth(deps.ActiveRoleIntrospector))
-	}
+	manager.Use(restActiveRoleMiddleware)
 	manager.Use(middleware.RequireRole(middleware.RoleManager))
 	manager.GET("/analytics/overview", handler.NewManagerAnalyticsOverview(deps.ManagerLiveRepo, deps.ManagerRollupRepo))
 	manager.GET("/analytics/stats", handler.NewManagerAnalyticsStats(deps.ManagerStatsRepo))
-	if cfg.ProofOnlyWebSocketActiveRoleEnabled {
-		engine.GET(
-			"/v1/manager/analytics/live",
-			middleware.ActiveRoleWebSocketAuth(deps.TokenVerifier, deps.ActiveRoleIntrospector),
-			analyticsws.NewManagerLiveHandler().Handle,
-		)
-	}
+	engine.GET(
+		"/v1/manager/analytics/live",
+		middleware.ActiveRoleWebSocketAuth(deps.TokenVerifier, deps.ActiveRoleIntrospector, cfg.ProofOnlyWebSocketActiveRoleEnabled),
+		analyticsws.NewManagerLiveHandler().Handle,
+	)
 
 	owner := protected.Group("/v1/owner")
-	if cfg.ProofOnlyRESTActiveRoleEnabled {
-		owner.Use(middleware.ActiveRoleRESTAuth(deps.ActiveRoleIntrospector))
-	}
+	owner.Use(restActiveRoleMiddleware)
 	owner.Use(middleware.RequireRole(middleware.RoleOwner))
 	owner.GET("/analytics/overview", handler.NewOwnerAnalyticsOverview(deps.OwnerAggregateRepo))
 	owner.GET("/analytics/stats", handler.NewOwnerAnalyticsStats(deps.OwnerAggregateRepo))
