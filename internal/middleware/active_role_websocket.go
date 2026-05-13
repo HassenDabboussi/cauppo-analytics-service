@@ -1,7 +1,6 @@
 package middleware
 
 import (
-	"encoding/base64"
 	"strings"
 
 	apihttp "github.com/cauppo/analytics-service/internal/http"
@@ -109,12 +108,7 @@ func parseActiveRoleWebSocketCarrier(header string, proofOnlyRequired bool) (act
 		case part == activeRoleWebSocketProofOnlyProtocol:
 			carrier.proofOnly = true
 		case strings.HasPrefix(part, activeRoleWebSocketBearerPrefix):
-			encoded := strings.TrimPrefix(part, activeRoleWebSocketBearerPrefix)
-			decoded, err := base64.RawURLEncoding.DecodeString(encoded)
-			if err != nil {
-				return activeRoleWebSocketCarrier{}, false
-			}
-			carrier.token = string(decoded)
+			carrier.token = strings.TrimSpace(strings.TrimPrefix(part, activeRoleWebSocketBearerPrefix))
 		case strings.HasPrefix(part, activeRoleWebSocketSessionPrefix):
 			carrier.activeRoleSessionRef = strings.TrimSpace(strings.TrimPrefix(part, activeRoleWebSocketSessionPrefix))
 		}

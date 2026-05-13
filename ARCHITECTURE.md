@@ -1,21 +1,23 @@
 # Analytics Service ARCHITECTURE.md
-Version: 0.1.4
-Date: 2026-04-25
+Version: 0.1.5
+Date: 2026-05-12
 Language: Go
 Framework: Gin 1.12.0
 
 ## 1. Service Responsibility
-analytics-service owns real-time manager KPIs, historical restaurant and organization rollups, and the manager-only live analytics stream. It does not own order, menu, feedback, or user authority, and it does not provide owner realtime sockets in v0.1. Its primary responsibilities are event ingestion, Redis live counters, and PostgreSQL rollup storage with a dedicated read path.
+analytics-service owns manager KPIs, historical restaurant and organization rollup reads, owner aggregate analytics, and the manager-only live analytics stream. It does not own order, menu, feedback, payment, table-session, or user authority, and it does not provide owner realtime sockets in v0.1. Its current runtime is a read-path service backed by Redis and PostgreSQL; event ingestion and rollup worker responsibilities are intended service responsibilities but are not started from the production boot path yet.
 
-### Runtime Status (2026-04-25)
-- All five documented analytics REST endpoints are mounted from the production router and wired to real repository implementations: `GET /v1/manager/analytics/overview`, `GET /v1/manager/analytics/stats`, `GET /v1/owner/analytics/overview`, `GET /v1/owner/analytics/stats`, and `GET /v1/owner/analytics/feedback/global`.
+### Runtime Status (2026-05-12)
+- All five documented analytics REST endpoints are mounted from the production router and wired to repository implementations: `GET /v1/manager/analytics/overview`, `GET /v1/manager/analytics/stats`, `GET /v1/owner/analytics/overview`, `GET /v1/owner/analytics/stats`, and `GET /v1/owner/analytics/feedback/global`.
 - Manager overview: Redis-backed live counters (`RedisManagerLiveRepository`) with fallback to PostgreSQL daily rollup (`PgxManagerRollupRepository`) when Redis misses.
 - Manager stats: PostgreSQL period aggregates via `PgxManagerStatsRepository`, reporting actual replica sync timestamp in freshness metadata.
 - Owner overview: PostgreSQL org-scoped aggregation across restaurants via `PgxOwnerAggregateRepository`, scoped by the active-role introspection result for the OWNER organization context; raw JWT claims remain identity inputs, not the final authorization authority.
+- Owner stats: organization-level aggregate stats are derived from `PgxOwnerAggregateRepository`; optional `restaurantId` query narrows the response shape to a restaurant-level owner-visible stats view when the repository snapshot contains that restaurant.
 - The four overview and stats endpoints append a canonical `freshness` object — see §4.1.
-- Event consumers and rollup persistence workers are not started from `cmd/server/main.go` yet.
+- `cmd/server/main.go` connects PostgreSQL primary/read-replica, Redis, and RabbitMQ for readiness and future consumers, but it does not start RabbitMQ event consumers, Redis counter mutators, or rollup persistence workers yet.
 - The manager live WebSocket route is part of the live `active-role-only` runtime. The handshake uses the shared browser-compatible WebSocket carrier, admits `MANAGER` only, and requires bearer verification plus user-service active-role introspection before subscription begins.
 - Protected analytics routes intentionally trust only Zitadel-verifiable bearer tokens for the configured shared API project audience value minted by Zitadel when the client requests `urn:zitadel:iam:org:project:id:{projectId}:aud`. A locally signed user-service scoped token, a token minted for a service-local audience such as `user-service`, a token carrying only the logical alias `cauppo-api` when runtime is configured differently, or a protected request missing valid active-role context is non-canonical for analytics-service and must be rejected.
+- Legacy `dual`, selected-role-in-bearer, bearer-claim role/context authority, query-token WebSocket auth, first-message WebSocket auth, proof-only gates, and recovery-manifest contract gates are historical migration/proof artifacts. They are not active runtime behavior and must not be reintroduced into normal contract verification.
 
 ## 2. Technology Stack
 | Component | Library/Version | Purpose |
@@ -36,22 +38,14 @@ analytics-service/
 ├── cmd/
 │   ├── api/
 │   └── server/
-├── contracts/
-│   ├── events/
-│   └── ws/
 ├── internal/
-  │   ├── analytics/
-│   ├── cache/
+│   ├── analytics/
 │   ├── config/
 │   ├── db/
-│   ├── domain/
-│   ├── events/
 │   ├── handler/
 │   ├── http/
 │   ├── integrations/
-│   ├── lib/
 │   ├── middleware/
-│   ├── persistence/
 │   ├── router/
 │   └── websocket/
 ├── migrations/
@@ -78,19 +72,24 @@ analytics-service/
 | GET | /v1/owner/analytics/stats | Yes | OWNER | Read aggregated organization statistics |
 | GET | /v1/owner/analytics/feedback/global | Yes | OWNER | Read aggregated feedback metrics across the organization |
 
-### Internal Endpoints (if any)
+### Internal Endpoints
 No canonical internal REST endpoints are exposed by analytics-service in v0.1.
 
 ### Authorization Claim Contract
 - Protected analytics REST routes and the manager live WebSocket are `active-role-only` surfaces. The service first verifies the Zitadel bearer locally against the configured issuer, JWKS, and shared API audience, then resolves the selected business context through `POST /internal/v1/auth/active-role/introspect` on user-service using `X-Cauppo-Active-Role`.
 - Manager routes require an introspection result with `role=MANAGER`, `contextType=restaurant`, and a canonical restaurant context identifier. The resolved restaurant context is the only authority for request scoping.
 - Owner routes require an introspection result with `role=OWNER`, `contextType=organization`, and a canonical organization context identifier. The resolved organization context is the only authority for owner aggregates.
-- Raw bearer claims remain identity inputs only for the `(iss, sub, sid, client_id)` binding check enforced by user-service introspection. A missing or mismatched active-role session, scope drift, audience drift, or legacy claim-only request is an authorization failure and must be rejected without local fallback.
+- Raw bearer claims remain identity inputs only for the binding check enforced by user-service introspection. Route authorization must use the introspected active-role result, not stale role/context claims embedded in the bearer.
+- A missing active-role session, revoked active-role session, audience drift, malformed public carrier, or legacy claim-only request is an authorization failure and must be rejected without local fallback.
+- If user-service introspection returns a valid active-role session whose role/context differs from stale bearer role/context claims, analytics-service must authorize and scope the request by the introspected active-role session. This is the intended final model, not an `AUTH_MISMATCH`.
+- `AUTH_MISMATCH` remains appropriate only when user-service introspection itself rejects the bearer/session binding or returns an invalid/incomplete active-role result.
 
 ### Realtime Contract Notes
 - `GET /v1/owner/analytics/feedback/global` is a live owner REST surface in the production router. It follows the same `active-role-only` bearer-plus-introspection contract as `/v1/owner/analytics/overview` and `/v1/owner/analytics/stats`, and it does not authorize any owner realtime expansion.
-- The manager live WebSocket is now a live `active-role-only` surface on the normal boot path. Browser clients must use the shared active-role handshake carrier; query-parameter JWT transport, first-message auth bootstrapping, and proof-only websocket gates are non-canonical.
-- The live owner analytics contract is organization-scoped REST only: `GET /v1/owner/analytics/overview`, `GET /v1/owner/analytics/stats`, and `GET /v1/owner/analytics/feedback/global`. Older wording about owner comparison or by-restaurant analytics is stale seed-doc debt and does not authorize a separate owner endpoint, per-restaurant owner drilldown surface, or any owner live socket in v0.1.
+- The manager live WebSocket is a live `active-role-only` surface on the normal boot path. Browser clients must use the shared active-role handshake carrier with bearer proof and active-role session reference in the WebSocket subprotocol list; query-parameter JWT transport and first-message auth bootstrapping are non-canonical.
+- The manager live WebSocket admits only an introspected `MANAGER` active role with restaurant context. A stale bearer that says OWNER can still connect if the active-role session introspects to MANAGER; an introspected OWNER active role is rejected with the owner-realtime-forbidden envelope.
+- The current manager live stream emits an immediate `analytics.live_status` degraded event with reason `REST_SNAPSHOT_ONLY` after upgrade. It does not yet fan out live order/counter updates from RabbitMQ consumers.
+- The live owner analytics contract is organization-scoped REST only: `GET /v1/owner/analytics/overview`, `GET /v1/owner/analytics/stats`, and `GET /v1/owner/analytics/feedback/global`. Older wording about owner comparison or separate owner realtime is stale seed-doc debt and does not authorize a separate owner endpoint or any owner live socket in v0.1.
 
 ### §4.1 Freshness Contract
 Every analytics REST response (`/overview` and `/stats` for both manager and owner) appends a `freshness` object:
@@ -171,9 +170,11 @@ Every analytics REST response (`/overview` and `/stats` for both manager and own
 | cauppo.analytics | analytics.daily_rollup_completed | Daily rollup job completes | restaurantId, date, totalRevenue, ordersCount, servedCount, cancelledCount, averageOrderValue, peakHour |
 
 ## 7. Events Consumed
+No RabbitMQ event consumer is currently started from `cmd/server/main.go`. The table below is the intended consumer contract for the service once ingestion workers are wired into the boot path.
+
 | Exchange | Routing Key | Handler Action |
 |---|---|---|
-| cauppo.orders | order.created | Increment live counters and item stats |
+| cauppo.orders | order.created | Increment live counters and item stats for one placed order |
 | cauppo.orders | order.status_changed | Update active and served counters and push manager live updates |
 | cauppo.orders | order.cancelled | Decrement active counts and increment cancelled counts |
 | cauppo.feedback | feedback.submitted | Maintain feedback metrics for manager and owner views |
@@ -185,6 +186,12 @@ Every analytics REST response (`/overview` and `/stats` for both manager and own
 | cauppo.subscriptions | subscription.created | Feed owner business KPIs |
 | cauppo.subscriptions | subscription.renewed | Feed owner business KPIs |
 | cauppo.payments | payment.succeeded | Feed owner business KPIs |
+
+### Shared Table-Order Event Semantics
+- Analytics treats a placed table order as one order for counters, revenue, cancellation, feedback eligibility, and rollups.
+- Optional `tableSessionId`, `participationMode`, `participantUserIds`, `participantSections`, or readiness-derived placement metadata are read-model dimensions only.
+- Participant metadata must not create split-payment authority, per-participant ledger authority, same-waiter assignment semantics, or multiple analytics orders from one placed table order.
+- Customer/order-service authorization remains outside analytics-service; analytics consumers must never use event participant metadata as auth authority.
 
 ## 8. Dependencies
 ### Upstream (services this service calls)
@@ -208,9 +215,9 @@ Every analytics REST response (`/overview` and `/stats` for both manager and own
 ## 10. Testing Strategy
 | Test Type | Tooling | Location | Notes |
 |---|---|---|---|
-| Integration | go test | tests/integration | Event-to-counter, rollup, and report-query flows |
-| Contract | go test | tests/contract | Consumed event schemas and websocket message contracts |
-| Benchmark | go test -bench | tests/benchmarks | Counter updates, report queries, and websocket fan-out |
+| Integration | go test | tests/integration | Repository fallback, rollup/read-path, and report-query flows |
+| Contract | go test | tests/contract | Protected REST, active-role authorization, response shape, and websocket message contracts |
+| Benchmark | go test -bench | tests/benchmarks | Report queries and future counter/websocket fan-out paths |
 
 ### Task Mode Classification Guide
 | Scenario | Task Mode | Rationale |
@@ -241,6 +248,10 @@ Every analytics REST response (`/overview` and `/stats` for both manager and own
 | REDIS_URL | Yes | Redis connection string for live counters |
 | RABBITMQ_URL | Yes | RabbitMQ broker connection string |
 | ZITADEL_ISSUER_URL | Yes | Zitadel OIDC issuer URL |
+| ZITADEL_JWKS_URL | Yes | Zitadel JWKS URL used for local bearer verification |
 | ZITADEL_AUDIENCE | Yes | Expected real project audience value for the shared frontend bearer; configure the value Zitadel actually emits for the requested `urn:zitadel:iam:org:project:id:{projectId}:aud` scope rather than assuming the literal alias `cauppo-api` |
 | USER_SERVICE_INTERNAL_URL | Yes | Base URL for user-service internal endpoints |
-| ANALYTICS_LIVE_TTL_HOURS | Yes | TTL for live counter retention |
+| ANALYTICS_SERVICE_PROOF_ONLY_ACTIVE_ROLE_REST_ENABLED | No | Historical proof-lane flag; production boot forces REST active-role-only and this must not be used to restore legacy fallback |
+| ANALYTICS_SERVICE_PROOF_ONLY_ACTIVE_ROLE_WEBSOCKET_ENABLED | No | Historical proof-lane flag; normal WebSocket runtime requires the shared bearer-plus-active-role carrier and must not accept query-token auth |
+
+The test environment also accepts service-prefixed aliases such as `ANALYTICS_SERVICE_DATABASE_URL`, `ANALYTICS_SERVICE_REDIS_URL`, `ANALYTICS_SERVICE_RABBITMQ_URL`, `ANALYTICS_SERVICE_ZITADEL_ISSUER`, `ANALYTICS_SERVICE_ZITADEL_JWKS_URL`, `ANALYTICS_SERVICE_JWT_AUDIENCE`, and `ANALYTICS_SERVICE_USER_SERVICE_INTERNAL_URL` when `CAUPPO_ENV=test`.

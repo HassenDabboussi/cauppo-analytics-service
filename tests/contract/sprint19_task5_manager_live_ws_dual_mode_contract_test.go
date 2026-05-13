@@ -66,7 +66,7 @@ func TestSprint19Task5ManagerLiveDualModePreservesOwnerRealtimeExclusion(t *test
 	}
 }
 
-func TestSprint19Task5ManagerLiveDualModeFailsClosedOnActiveRoleMismatch(t *testing.T) {
+func TestSprint19Task5ManagerLiveFinalActiveRoleAuthorityAllowsResolvedManagerScope(t *testing.T) {
 	t.Parallel()
 
 	server := httptest.NewServer(newAnalyticsContractRouterWithConfig(config.Config{}, map[string]middleware.AuthClaims{
@@ -83,16 +83,13 @@ func TestSprint19Task5ManagerLiveDualModeFailsClosedOnActiveRoleMismatch(t *test
 	if err != nil {
 		t.Fatalf("perform analytics websocket handshake: %v", err)
 	}
+	defer func() { _ = response.Body.Close() }()
 
-	envelope := decodeAnalyticsHandshakeErrorEnvelope(t, response)
-	if response.StatusCode != http.StatusForbidden {
-		t.Fatalf("status = %d, want %d; envelope = %#v", response.StatusCode, http.StatusForbidden, envelope)
+	if response.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("status = %d, want %d", response.StatusCode, http.StatusSwitchingProtocols)
 	}
-	if envelope.Error.Code != "WEBSOCKET_AUTH_MISMATCH" {
-		t.Fatalf("error.code = %q, want %q", envelope.Error.Code, "WEBSOCKET_AUTH_MISMATCH")
-	}
-	if envelope.Path != "/v1/manager/analytics/live" {
-		t.Fatalf("path = %q, want %q", envelope.Path, "/v1/manager/analytics/live")
+	if got := response.Header.Get("Sec-WebSocket-Protocol"); got != analyticsActiveRoleWebSocketProtocol {
+		t.Fatalf("selected subprotocol = %q, want %q", got, analyticsActiveRoleWebSocketProtocol)
 	}
 }
 

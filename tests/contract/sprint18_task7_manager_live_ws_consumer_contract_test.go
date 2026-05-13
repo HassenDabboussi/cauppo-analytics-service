@@ -9,7 +9,7 @@ import (
 	"github.com/cauppo/analytics-service/internal/middleware"
 )
 
-func TestSprint18Task7ManagerLiveHandshakeFailsClosedOnActiveRoleMismatch(t *testing.T) {
+func TestSprint18Task7ManagerLiveHandshakeUsesActiveRoleAuthority(t *testing.T) {
 	t.Parallel()
 
 	testCases := []struct {
@@ -20,17 +20,16 @@ func TestSprint18Task7ManagerLiveHandshakeFailsClosedOnActiveRoleMismatch(t *tes
 		wantResponsePath string
 	}{
 		{
-			name:             "restaurant context mismatch",
+			name:             "manager active role authority drives restaurant scope",
 			activeRoleRef:    "analytics-session-ref-context-mismatch-rest-999",
-			wantStatusCode:   http.StatusForbidden,
-			wantErrorCode:    "WEBSOCKET_AUTH_MISMATCH",
+			wantStatusCode:   http.StatusSwitchingProtocols,
 			wantResponsePath: "/v1/manager/analytics/live",
 		},
 		{
-			name:             "role mismatch keeps owner live excluded from manager route",
+			name:             "owner active role remains excluded from manager route",
 			activeRoleRef:    "analytics-session-ref-role-mismatch-owner",
 			wantStatusCode:   http.StatusForbidden,
-			wantErrorCode:    "WEBSOCKET_AUTH_MISMATCH",
+			wantErrorCode:    "WEBSOCKET_OWNER_REALTIME_FORBIDDEN",
 			wantResponsePath: "/v1/manager/analytics/live",
 		},
 	}
@@ -54,9 +53,15 @@ func TestSprint18Task7ManagerLiveHandshakeFailsClosedOnActiveRoleMismatch(t *tes
 			if err != nil {
 				t.Fatalf("perform analytics websocket handshake: %v", err)
 			}
-			if response.StatusCode == http.StatusSwitchingProtocols {
-				_ = response.Body.Close()
-				t.Fatalf("status = %d, want %d; websocket upgrade succeeded for active-role mismatch", response.StatusCode, testCase.wantStatusCode)
+			if testCase.wantStatusCode == http.StatusSwitchingProtocols {
+				defer func() { _ = response.Body.Close() }()
+				if response.StatusCode != http.StatusSwitchingProtocols {
+					t.Fatalf("status = %d, want %d", response.StatusCode, http.StatusSwitchingProtocols)
+				}
+				if got := response.Header.Get("Sec-WebSocket-Protocol"); got != analyticsActiveRoleWebSocketProtocol {
+					t.Fatalf("selected subprotocol = %q, want %q", got, analyticsActiveRoleWebSocketProtocol)
+				}
+				return
 			}
 
 			envelope := decodeAnalyticsHandshakeErrorEnvelope(t, response)

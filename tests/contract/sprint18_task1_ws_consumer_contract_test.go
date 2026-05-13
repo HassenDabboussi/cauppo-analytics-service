@@ -1,7 +1,6 @@
 package contract_test
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -137,6 +136,9 @@ func performAnalyticsWebSocketHandshake(baseURL string, path string, query url.V
 func decodeAnalyticsHandshakeErrorEnvelope(t *testing.T, response *http.Response) analyticsHandshakeErrorEnvelope {
 	t.Helper()
 	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode == http.StatusSwitchingProtocols {
+		t.Fatalf("expected websocket handshake failure envelope, got successful upgrade")
+	}
 
 	body, err := io.ReadAll(io.LimitReader(response.Body, 8*1024))
 	if err != nil {
@@ -154,7 +156,7 @@ func decodeAnalyticsHandshakeErrorEnvelope(t *testing.T, response *http.Response
 func analyticsCarrierProtocols(token string, activeRoleSessionRef string) []string {
 	return []string{
 		analyticsActiveRoleWebSocketProtocol,
-		analyticsBearerProtocolPrefix + base64.RawURLEncoding.EncodeToString([]byte(token)),
+		analyticsBearerProtocolPrefix + token,
 		analyticsSessionProtocolPrefix + activeRoleSessionRef,
 		analyticsActiveRoleWebSocketProofOnlyProtocol,
 	}
@@ -163,7 +165,7 @@ func analyticsCarrierProtocols(token string, activeRoleSessionRef string) []stri
 func analyticsLiveDualCarrierProtocols(token string, activeRoleSessionRef string) []string {
 	return []string{
 		analyticsActiveRoleWebSocketProtocol,
-		analyticsBearerProtocolPrefix + base64.RawURLEncoding.EncodeToString([]byte(token)),
+		analyticsBearerProtocolPrefix + token,
 		analyticsSessionProtocolPrefix + activeRoleSessionRef,
 	}
 }

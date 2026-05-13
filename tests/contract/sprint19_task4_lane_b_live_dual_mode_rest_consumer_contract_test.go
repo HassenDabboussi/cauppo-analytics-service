@@ -44,7 +44,7 @@ func TestSprint22Task1AnalyticsFinalActiveRoleConsumerContract_ProtectedRestRout
 	}
 }
 
-func TestSprint19Task4LaneBLiveDualModeConsumerContract_AllowlistedRoutesFailClosedOnActiveRoleMismatch(t *testing.T) {
+func TestSprint19Task4LaneBFinalActiveRoleConsumerContract_ActiveRoleAuthorityDrivesProtectedRoutes(t *testing.T) {
 	t.Parallel()
 
 	engine := newAnalyticsContractRouterWithConfig(
@@ -62,11 +62,11 @@ func TestSprint19Task4LaneBLiveDualModeConsumerContract_AllowlistedRoutesFailClo
 		statusCode int
 		errorCode  string
 	}{
-		{name: "manager overview", path: "/v1/manager/analytics/overview", token: "manager-token", statusCode: http.StatusForbidden, errorCode: "AUTH_MISMATCH"},
-		{name: "manager stats", path: "/v1/manager/analytics/stats?period=week", token: "manager-token", statusCode: http.StatusForbidden, errorCode: "AUTH_MISMATCH"},
-		{name: "owner overview", path: "/v1/owner/analytics/overview", token: "owner-token", statusCode: http.StatusForbidden, errorCode: "AUTH_MISMATCH"},
-		{name: "owner stats", path: "/v1/owner/analytics/stats?period=week", token: "owner-token", statusCode: http.StatusForbidden, errorCode: "AUTH_MISMATCH"},
-		{name: "owner feedback global", path: "/v1/owner/analytics/feedback/global", token: "owner-token", statusCode: http.StatusForbidden, errorCode: "AUTH_MISMATCH"},
+		{name: "manager overview", path: "/v1/manager/analytics/overview", token: "manager-token", statusCode: http.StatusOK},
+		{name: "manager stats", path: "/v1/manager/analytics/stats?period=week", token: "manager-token", statusCode: http.StatusOK},
+		{name: "owner overview", path: "/v1/owner/analytics/overview", token: "owner-token", statusCode: http.StatusForbidden, errorCode: "FORBIDDEN"},
+		{name: "owner stats", path: "/v1/owner/analytics/stats?period=week", token: "owner-token", statusCode: http.StatusForbidden, errorCode: "FORBIDDEN"},
+		{name: "owner feedback global", path: "/v1/owner/analytics/feedback/global", token: "owner-token", statusCode: http.StatusForbidden, errorCode: "FORBIDDEN"},
 	}
 
 	for _, testCase := range testCases {
@@ -81,6 +81,13 @@ func TestSprint19Task4LaneBLiveDualModeConsumerContract_AllowlistedRoutesFailClo
 				testCase.token,
 				sprint19Task4LaneBActiveRoleMismatchRef,
 			)
+
+			if testCase.statusCode == http.StatusOK {
+				if response.Code != http.StatusOK {
+					t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusOK, response.Body.String())
+				}
+				return
+			}
 
 			assertErrorResponseCode(t, response, testCase.statusCode, testCase.errorCode)
 		})

@@ -58,7 +58,7 @@ func TestSprint18Task5OwnerAnalyticsRestRejectsInvalidActiveRoleBeforeAggregateL
 	}
 }
 
-func TestSprint18Task5ManagerAnalyticsRestRejectsActiveRoleMismatchExplicitly(t *testing.T) {
+func TestSprint18Task5ManagerAnalyticsRestUsesActiveRoleAuthorityOverLegacyBearerContext(t *testing.T) {
 	t.Parallel()
 
 	engine := newAnalyticsContractRouter(map[string]middleware.AuthClaims{
@@ -67,10 +67,19 @@ func TestSprint18Task5ManagerAnalyticsRestRejectsActiveRoleMismatchExplicitly(t 
 
 	response := performAnalyticsRequestWithActiveRole(engine, http.MethodGet, "/v1/manager/analytics/overview", "manager-token", "context-mismatch-rest-999")
 
-	assertErrorResponseCode(t, response, http.StatusForbidden, "AUTH_MISMATCH")
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusOK, response.Body.String())
+	}
+
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode response: %v; body = %s", err, response.Body.String())
+	}
+
+	assertJSONStringFieldEquals(t, payload, "restaurantId", "rest-999")
 }
 
-func TestSprint18Task5LiveBootPathRemainsLegacyOnlyByDefault(t *testing.T) {
+func TestSprint18Task5LiveBootPathRequiresActiveRoleOnlyByDefault(t *testing.T) {
 	t.Parallel()
 
 	engine := analyticsrouter.New(
@@ -85,16 +94,7 @@ func TestSprint18Task5LiveBootPathRemainsLegacyOnlyByDefault(t *testing.T) {
 	)
 
 	response := performAnalyticsRequestWithActiveRole(engine, http.MethodGet, "/v1/owner/analytics/overview", "owner-token", "")
-	if response.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d; body = %s", response.Code, http.StatusOK, response.Body.String())
-	}
-
-	var payload map[string]json.RawMessage
-	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
-		t.Fatalf("decode response: %v; body = %s", err, response.Body.String())
-	}
-
-	assertJSONStringFieldEquals(t, payload, "organizationId", "org-001")
+	assertErrorResponseCode(t, response, http.StatusUnauthorized, "UNAUTHORIZED")
 }
 
 type panicOwnerAggregateRepo struct{}
