@@ -9,13 +9,17 @@ import (
 type LiveOverview struct {
 	Date              string // "YYYY-MM-DD" format
 	RestaurantID      string
+	RestaurantName    string
 	TodayRevenue      float64
 	TodayOrdersCount  int64
 	TodayAverageOrder float64
 	ActiveOrdersCount int64
 	ServedOrdersCount int64
+	PaidOrdersCount   int64
+	CancelledCount    int64
 	PopularItems      []LivePopularItem
 	RecentOrders      []LiveRecentOrder
+	RevenueTrend      []LiveRevenueTrendPoint
 	CapturedAt        time.Time // when the data was last refreshed
 }
 
@@ -32,7 +36,15 @@ type LiveRecentOrder struct {
 	TotalPrice  float64
 	Status      string
 	ItemCount   int64
+	GuestCount  int64
 	CreatedAt   string
+}
+
+type LiveRevenueTrendPoint struct {
+	BucketStart string
+	Label       string
+	Revenue     float64
+	OrdersCount int64
 }
 
 // ManagerLiveRepository reads today's real-time counters for a restaurant.
@@ -50,6 +62,7 @@ type OrgOverview struct {
 	ActiveRestaurants int
 	Aggregated        OrgAggregatedMetrics
 	ByRestaurant      []RestaurantSummary
+	RecentActivity    []RecentActivityEntry
 	CapturedAt        time.Time
 }
 
@@ -60,6 +73,8 @@ type OrgAggregatedMetrics struct {
 	ActiveOrdersCount int64
 	ServedOrdersCount int64
 	TotalStaff        int
+	ActiveStaffCount  int64
+	AverageRating     float64
 	RevenueTrend      []RevenueTrendPoint
 }
 
@@ -74,7 +89,17 @@ type RestaurantSummary struct {
 	TodayRevenue      float64
 	TodayOrdersCount  int64
 	ActiveOrdersCount int64
+	ActiveStaffCount  int64
 	AverageRating     float64
+}
+
+type RecentActivityEntry struct {
+	ActivityID     string
+	RestaurantID   string
+	RestaurantName string
+	Type           string
+	Description    string
+	OccurredAt     time.Time
 }
 
 // OwnerAggregateRepository reads organization-scoped analytics for an owner.
@@ -114,7 +139,65 @@ type StatsResult struct {
 	ServedCount       int64
 	CancelledCount    int64
 	AverageOrderValue float64
-	PeakHour          int
+	PeakDay           string
+	PeakHour          string
+	RevenueByDay      []StatsRevenueByDayPoint
+	OrdersByStatus    map[string]int64
+	TopItems          []StatsTopItem
+	TopRevenueItems   []StatsTopItem
+	RevenueByCategory []StatsRevenueByCategoryPoint
+	OrdersByHour      []StatsOrdersByHourPoint
+	PeakHours         []StatsPeakHourPoint
+	PeakDays          []StatsPeakDayPoint
+	ExtrasRevenue     []StatsExtraRevenuePoint
+}
+
+type StatsRevenueByDayPoint struct {
+	Date        string
+	Revenue     float64
+	OrdersCount int64
+}
+
+type StatsTopItem struct {
+	MenuItemID         string
+	Name               string
+	OrderedCount       int64
+	Revenue            float64
+	PercentageOfOrders float64
+}
+
+type StatsRevenueByCategoryPoint struct {
+	CategoryID string
+	Name       string
+	Revenue    float64
+	Percentage float64
+}
+
+type StatsOrdersByHourPoint struct {
+	Hour        string
+	OrdersCount int64
+}
+
+type StatsPeakHourPoint struct {
+	StartHour   string
+	EndHour     string
+	Revenue     float64
+	OrdersCount int64
+}
+
+type StatsPeakDayPoint struct {
+	Date        string
+	Label       string
+	Revenue     float64
+	OrdersCount int64
+}
+
+type StatsExtraRevenuePoint struct {
+	ExtraID    string
+	Name       string
+	Revenue    float64
+	Percentage float64
+	Quantity   int64
 }
 
 // ManagerStatsRepository reads historical period statistics for a restaurant.

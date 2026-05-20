@@ -25,6 +25,7 @@ var allowedTestEnvProvenances = map[string]struct{}{
 
 // Config holds the runtime configuration required by analytics-service.
 type Config struct {
+	Environment                         string
 	Port                                string
 	DatabaseURL                         string
 	AnalyticsReadReplicaURL             string
@@ -148,6 +149,7 @@ func Load() (Config, error) {
 	}
 
 	return Config{
+		Environment:                         environment,
 		Port:                                port,
 		DatabaseURL:                         databaseURL,
 		AnalyticsReadReplicaURL:             readReplicaURL,

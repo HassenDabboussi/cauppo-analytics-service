@@ -13,7 +13,9 @@ import (
 
 	analytics "github.com/cauppo/analytics-service/internal/analytics"
 	"github.com/cauppo/analytics-service/internal/config"
+	"github.com/cauppo/analytics-service/internal/consumer"
 	"github.com/cauppo/analytics-service/internal/db"
+	"github.com/cauppo/analytics-service/internal/integrations/userservice"
 	"github.com/cauppo/analytics-service/internal/middleware"
 	"github.com/cauppo/analytics-service/internal/router"
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -69,14 +71,40 @@ func main() {
 		readPool = databasePools.Primary
 	}
 
-	managerLiveRepo := analytics.NewRedisManagerLiveRepository(redisClient)
+	managerLiveRepo := analytics.NewRedisManagerLiveRepositoryWithQueryStore(redisClient, databasePools.Primary)
+	managerLiveWriter := analytics.NewRedisManagerLiveCounterWriter(redisClient)
 	managerRollupRepo := analytics.NewPgxManagerRollupRepository(readPool)
 	managerStatsRepo := analytics.NewPgxManagerStatsRepository(readPool)
 	ownerAggregateRepo := analytics.NewPgxOwnerAggregateRepository(readPool)
+	restaurantContextRepo := analytics.NewPgxRestaurantContextRepository(databasePools.Primary)
+	var managerMaintainer analytics.RestaurantAnalyticsMaintainer
+
+	if (cfg.Environment == "development" || cfg.Environment == "test") &&
+		cfg.UserServiceInternalURL != "" &&
+		cfg.AnalyticsReadReplicaURL != "" {
+		projectionRepairClient, repairErr := userservice.NewProjectionRepairClient(cfg.UserServiceInternalURL)
+		if repairErr != nil {
+			log.Printf("analytics-service: initialize projection repair client: %v", repairErr)
+		} else {
+			managerMaintainer = analytics.NewMaintenanceService(databasePools.Primary, databasePools.ReadReplica, projectionRepairClient)
+		}
+	}
 
 	rabbitConnection, err := amqp.Dial(cfg.RabbitMQURL)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "connecting RabbitMQ: %v\n", err)
+		os.Exit(1)
+	}
+
+	analyticsProcessor := analytics.NewTransactionalEventProcessor(
+		databasePools.Primary,
+		analytics.DefaultTransactionalEventHandlers(restaurantContextRepo, managerLiveWriter),
+	)
+	consumerService := consumer.NewService(rabbitConnection, analyticsProcessor)
+	consumerCtx, cancelConsumer := context.WithCancel(context.Background())
+	defer cancelConsumer()
+	if err := consumerService.Start(consumerCtx); err != nil {
+		fmt.Fprintf(os.Stderr, "starting analytics consumer: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -89,6 +117,8 @@ func main() {
 		OwnerAggregateRepo: ownerAggregateRepo,
 		ManagerRollupRepo:  managerRollupRepo,
 		ManagerStatsRepo:   managerStatsRepo,
+		ManagerMaintainer:  managerMaintainer,
+		AnalyticsConsumer:  consumerService,
 	}
 
 	cfg.ProofOnlyRESTActiveRoleEnabled = true
@@ -115,6 +145,7 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	defer databasePools.Close()
+	cancelConsumer()
 
 	if shutdownErr := server.Shutdown(ctx); shutdownErr != nil {
 		log.Printf("shutting down HTTP server: %v", shutdownErr)

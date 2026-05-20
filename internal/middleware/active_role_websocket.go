@@ -108,7 +108,7 @@ func parseActiveRoleWebSocketCarrier(header string, proofOnlyRequired bool) (act
 		case part == activeRoleWebSocketProofOnlyProtocol:
 			carrier.proofOnly = true
 		case strings.HasPrefix(part, activeRoleWebSocketBearerPrefix):
-			carrier.token = strings.TrimSpace(strings.TrimPrefix(part, activeRoleWebSocketBearerPrefix))
+			carrier.token = strings.TrimPrefix(part, activeRoleWebSocketBearerPrefix)
 		case strings.HasPrefix(part, activeRoleWebSocketSessionPrefix):
 			carrier.activeRoleSessionRef = strings.TrimSpace(strings.TrimPrefix(part, activeRoleWebSocketSessionPrefix))
 		}

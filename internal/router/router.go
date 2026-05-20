@@ -31,6 +31,11 @@ type RabbitMQStatusChecker interface {
 	IsClosed() bool
 }
 
+type AnalyticsConsumerStatusChecker interface {
+	BrokerConnected() bool
+	ConsumerActive() bool
+}
+
 type Dependencies struct {
 	Database               DatabasePinger
 	RedisClient            *redis.Client
@@ -41,6 +46,8 @@ type Dependencies struct {
 	OwnerAggregateRepo     analytics.OwnerAggregateRepository
 	ManagerRollupRepo      analytics.ManagerRollupRepository
 	ManagerStatsRepo       analytics.ManagerStatsRepository
+	ManagerMaintainer      analytics.RestaurantAnalyticsMaintainer
+	AnalyticsConsumer      AnalyticsConsumerStatusChecker
 }
 
 // New constructs the analytics-service HTTP router.
@@ -55,6 +62,7 @@ func New(cfg config.Config, version string, overrides ...Dependencies) *gin.Engi
 	}))
 
 	engine.GET("/health", handler.Health("analytics-service", version, buildHealthChecks(deps)))
+	engine.GET("/ready", handler.Health("analytics-service", version, buildReadinessChecks(deps)))
 
 	protected := engine.Group("/")
 	protected.Use(middleware.JWTAuth(deps.TokenVerifier))
@@ -66,19 +74,21 @@ func New(cfg config.Config, version string, overrides ...Dependencies) *gin.Engi
 	manager := protected.Group("/v1/manager")
 	manager.Use(restActiveRoleMiddleware)
 	manager.Use(middleware.RequireRole(middleware.RoleManager))
-	manager.GET("/analytics/overview", handler.NewManagerAnalyticsOverview(deps.ManagerLiveRepo, deps.ManagerRollupRepo))
-	manager.GET("/analytics/stats", handler.NewManagerAnalyticsStats(deps.ManagerStatsRepo))
+	manager.GET("/analytics/overview", handler.NewManagerAnalyticsOverview(deps.ManagerLiveRepo, deps.ManagerRollupRepo, deps.ManagerMaintainer))
+	manager.GET("/analytics/stats", handler.NewManagerAnalyticsStats(deps.ManagerStatsRepo, deps.ManagerMaintainer))
 	engine.GET(
 		"/v1/manager/analytics/live",
 		middleware.ActiveRoleWebSocketAuth(deps.TokenVerifier, deps.ActiveRoleIntrospector, cfg.ProofOnlyWebSocketActiveRoleEnabled),
-		analyticsws.NewManagerLiveHandler().Handle,
+		analyticsws.NewManagerLiveHandler(deps.RedisClient, deps.ManagerLiveRepo).Handle,
 	)
 
 	owner := protected.Group("/v1/owner")
 	owner.Use(restActiveRoleMiddleware)
 	owner.Use(middleware.RequireRole(middleware.RoleOwner))
 	owner.GET("/analytics/overview", handler.NewOwnerAnalyticsOverview(deps.OwnerAggregateRepo))
-	owner.GET("/analytics/stats", handler.NewOwnerAnalyticsStats(deps.OwnerAggregateRepo))
+	owner.GET("/analytics/stats", handler.NewOwnerAnalyticsStats(deps.OwnerAggregateRepo, deps.ManagerStatsRepo))
+	owner.GET("/analytics/by-restaurant", handler.NewOwnerAnalyticsStats(deps.OwnerAggregateRepo, deps.ManagerStatsRepo))
+	owner.GET("/restaurants/:restaurantId/analytics", handler.NewOwnerAnalyticsStats(deps.OwnerAggregateRepo, deps.ManagerStatsRepo))
 	owner.GET("/analytics/feedback/global", handler.NewOwnerAnalyticsFeedbackGlobal(deps.OwnerAggregateRepo))
 
 	engine.NoRoute(func(c *gin.Context) {
@@ -173,6 +183,25 @@ func buildHealthChecks(deps Dependencies) map[string]handler.CheckFn {
 			return "ok"
 		},
 	}
+}
+
+func buildReadinessChecks(deps Dependencies) map[string]handler.CheckFn {
+	checks := buildHealthChecks(deps)
+	checks["analytics_consumer"] = func(context.Context) string {
+		if deps.AnalyticsConsumer == nil {
+			return "error: consumer unavailable"
+		}
+		if !deps.AnalyticsConsumer.BrokerConnected() {
+			return "error: broker disconnected"
+		}
+		if !deps.AnalyticsConsumer.ConsumerActive() {
+			return "error: consumer inactive"
+		}
+
+		return "ok"
+	}
+
+	return checks
 }
 
 func traceMiddleware(headerName string) gin.HandlerFunc {

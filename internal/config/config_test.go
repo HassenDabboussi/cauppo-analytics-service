@@ -20,6 +20,7 @@ func TestLoadUsesApprovedAnalyticsServiceIsolatedTestEnv(t *testing.T) {
 	t.Setenv("ANALYTICS_SERVICE_ZITADEL_ISSUER_URL", "http://localhost:8080")
 	t.Setenv("ANALYTICS_SERVICE_ZITADEL_JWKS_URL", "http://localhost:8080/oauth/v2/keys")
 	t.Setenv("ANALYTICS_SERVICE_JWT_AUDIENCE", "cauppo-api")
+	t.Setenv("ANALYTICS_SERVICE_USER_SERVICE_INTERNAL_URL", "http://localhost:3001/internal/v1")
 
 	cfg, err := Load()
 	if err != nil {
@@ -60,6 +61,7 @@ func TestLoadRejectsNonTestAnalyticsDatabaseInTestEnv(t *testing.T) {
 	t.Setenv("ANALYTICS_SERVICE_ZITADEL_ISSUER_URL", "http://localhost:8080")
 	t.Setenv("ANALYTICS_SERVICE_ZITADEL_JWKS_URL", "http://localhost:8080/oauth/v2/keys")
 	t.Setenv("ANALYTICS_SERVICE_JWT_AUDIENCE", "cauppo-api")
+	t.Setenv("ANALYTICS_SERVICE_USER_SERVICE_INTERNAL_URL", "http://localhost:3001/internal/v1")
 
 	_, err := Load()
 	if err == nil {
@@ -89,6 +91,7 @@ func TestLoadRequiresExplicitAnalyticsAuthValuesInApprovedIsolatedTestRuntime(t 
 	t.Setenv("ANALYTICS_SERVICE_ANALYTICS_READ_REPLICA_URL", "postgresql://postgres:postgres@localhost:5432/cauppo_analytics_read_test")
 	t.Setenv("ANALYTICS_SERVICE_REDIS_URL", "redis://localhost:6379/1")
 	t.Setenv("ANALYTICS_SERVICE_RABBITMQ_URL", "amqp://guest:guest@localhost:5672/test")
+	t.Setenv("ANALYTICS_SERVICE_USER_SERVICE_INTERNAL_URL", "http://localhost:3001/internal/v1")
 
 	manifestPath := filepath.Join(t.TempDir(), "retired.auth-manifest.env")
 	if err := os.WriteFile(manifestPath, []byte(strings.Join([]string{

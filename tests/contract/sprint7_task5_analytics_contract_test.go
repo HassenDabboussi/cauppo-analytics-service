@@ -34,9 +34,34 @@ func TestManagerAnalyticsOverview_AuthorizedRequest_ReturnsContractCompliantShap
 		"todayAverageOrderValue",
 		"activeOrdersCount",
 		"servedOrdersCount",
+		"paidOrdersCount",
+		"cancelledOrdersCount",
+		"revenueDelta",
+		"ordersDelta",
+		"averageOrderValueDelta",
 		"recentOrders",
 		"popularItems",
+		"revenueTrend",
 		"freshness",
+	})
+	payload := decodeResponsePayload(t, response)
+	assertJSONObjectFields(t, payload["revenueDelta"], []string{
+		"value",
+		"percentage",
+		"direction",
+		"comparisonLabel",
+	})
+	assertJSONObjectFields(t, payload["ordersDelta"], []string{
+		"value",
+		"percentage",
+		"direction",
+		"comparisonLabel",
+	})
+	assertJSONObjectFields(t, payload["averageOrderValueDelta"], []string{
+		"value",
+		"percentage",
+		"direction",
+		"comparisonLabel",
 	})
 	assertFreshnessContract(t, decodeFreshnessPayload(t, response))
 }
@@ -56,8 +81,12 @@ func TestManagerAnalyticsStats_AuthorizedRequest_ReturnsContractCompliantShape(t
 		"revenueByDay",
 		"ordersByStatus",
 		"topItems",
+		"topRevenueItems",
 		"revenueByCategory",
 		"ordersByHour",
+		"peakHours",
+		"peakDays",
+		"extrasRevenue",
 		"freshness",
 	})
 	assertFreshnessContract(t, decodeFreshnessPayload(t, response))
@@ -78,6 +107,7 @@ func TestOwnerAnalyticsOverview_AuthorizedRequest_ReturnsContractCompliantShape(
 		"activeRestaurants",
 		"aggregated",
 		"byRestaurant",
+		"recentActivity",
 		"freshness",
 	})
 	assertFreshnessContract(t, decodeFreshnessPayload(t, response))
@@ -95,6 +125,7 @@ func TestOwnerAnalyticsStats_AuthorizedRequest_ReturnsContractCompliantShape(t *
 		"startDate",
 		"endDate",
 		"organizationId",
+		"organizationName",
 		"aggregated",
 		"performanceHighlights",
 		"revenueTrend",

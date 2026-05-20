@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"log"
 	"math"
 	"net/http"
 	"sort"
@@ -15,13 +16,20 @@ import (
 )
 
 type managerOverviewResponse struct {
+	restaurantName    string
 	todayRevenue      float64
 	todayOrdersCount  int64
 	todayAverageOrder float64
 	activeOrdersCount int64
 	servedOrdersCount int64
+	paidOrdersCount   int64
+	cancelledCount    int64
 	recentOrders      []map[string]any
 	popularItems      []map[string]any
+	revenueTrend      []map[string]any
+	revenueDelta      map[string]any
+	ordersDelta       map[string]any
+	averageDelta      map[string]any
 	freshnessStatus   string
 	freshnessAsOf     time.Time
 	freshnessSource   string
@@ -34,18 +42,30 @@ type ownerOverviewSnapshot struct {
 	activeRestaurants int
 	aggregated        analytics.OrgAggregatedMetrics
 	byRestaurant      []analytics.RestaurantSummary
+	recentActivity    []analytics.RecentActivityEntry
 	freshnessStatus   string
 	freshnessAsOf     time.Time
 	freshnessSource   string
 	hasData           bool
 }
 
-func NewManagerAnalyticsOverview(liveRepo analytics.ManagerLiveRepository, rollupRepo analytics.ManagerRollupRepository) gin.HandlerFunc {
+func NewManagerAnalyticsOverview(
+	liveRepo analytics.ManagerLiveRepository,
+	rollupRepo analytics.ManagerRollupRepository,
+	maintainer analytics.RestaurantAnalyticsMaintainer,
+) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claims, ok := middleware.ClaimsFromContext(c)
 		if !ok {
 			apihttp.WriteError(c, http.StatusUnauthorized, "UNAUTHORIZED", "missing or invalid token")
 			return
+		}
+
+		if maintainer != nil {
+			if err := maintainer.EnsureRestaurantScope(c.Request.Context(), claims.RestaurantID); err != nil {
+				log.Printf("manager overview maintenance failed for restaurant %s: %v", claims.RestaurantID, err)
+				c.Error(err)
+			}
 		}
 
 		now, today := resolveToday()
@@ -55,7 +75,10 @@ func NewManagerAnalyticsOverview(liveRepo analytics.ManagerLiveRepository, rollu
 	}
 }
 
-func NewManagerAnalyticsStats(statsRepo analytics.ManagerStatsRepository) gin.HandlerFunc {
+func NewManagerAnalyticsStats(
+	statsRepo analytics.ManagerStatsRepository,
+	maintainer analytics.RestaurantAnalyticsMaintainer,
+) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claims, ok := middleware.ClaimsFromContext(c)
 		if !ok {
@@ -66,6 +89,19 @@ func NewManagerAnalyticsStats(statsRepo analytics.ManagerStatsRepository) gin.Ha
 		period, startDate, endDate, ok := resolveStatsRange(c)
 		if !ok {
 			return
+		}
+
+		if maintainer != nil {
+			if err := maintainer.RefreshRestaurantAnalytics(c.Request.Context(), claims.RestaurantID, startDate, endDate); err != nil {
+				log.Printf(
+					"manager stats maintenance failed for restaurant %s range %s..%s: %v",
+					claims.RestaurantID,
+					startDate,
+					endDate,
+					err,
+				)
+				c.Error(err)
+			}
 		}
 
 		now := time.Now().UTC()
@@ -82,33 +118,13 @@ func NewManagerAnalyticsStats(statsRepo analytics.ManagerStatsRepository) gin.Ha
 			result, replicaAsOf, err := statsRepo.GetStats(c.Request.Context(), claims.RestaurantID, period, startDate, endDate)
 			if err == nil {
 				statsResult = mergeStatsResult(statsResult, result)
-				if !replicaAsOf.IsZero() {
-					freshnessAsOf = replicaAsOf.UTC()
-				}
+				freshnessStatus, freshnessAsOf = deriveReplicaFreshness(now, replicaAsOf, statsResultHasAnyData(statsResult))
 			}
 		} else {
 			freshnessSource = freshnessSourceRedis
 		}
 
-		c.JSON(http.StatusOK, gin.H{
-			"period":    statsResult.Period,
-			"startDate": statsResult.StartDate,
-			"endDate":   statsResult.EndDate,
-			"summary": gin.H{
-				"totalRevenue":      statsResult.TotalRevenue,
-				"totalOrders":       statsResult.OrdersCount,
-				"servedCount":       statsResult.ServedCount,
-				"cancelledCount":    statsResult.CancelledCount,
-				"averageOrderValue": statsResult.AverageOrderValue,
-				"peakHour":          statsResult.PeakHour,
-			},
-			"revenueByDay":      []map[string]any{},
-			"ordersByStatus":    gin.H{},
-			"topItems":          []map[string]any{},
-			"revenueByCategory": []map[string]any{},
-			"ordersByHour":      []map[string]any{},
-			"freshness":         freshnessPayload(freshnessStatus, freshnessAsOf, freshnessSource),
-		})
+		c.JSON(http.StatusOK, buildManagerStatsPayload(statsResult, freshnessStatus, freshnessAsOf, freshnessSource))
 	}
 }
 
@@ -128,7 +144,7 @@ func NewOwnerAnalyticsOverview(aggregateRepo analytics.OwnerAggregateRepository)
 	}
 }
 
-func NewOwnerAnalyticsStats(aggregateRepo analytics.OwnerAggregateRepository) gin.HandlerFunc {
+func NewOwnerAnalyticsStats(aggregateRepo analytics.OwnerAggregateRepository, statsRepo analytics.ManagerStatsRepository) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		claims, ok := middleware.ClaimsFromContext(c)
 		if !ok {
@@ -143,10 +159,10 @@ func NewOwnerAnalyticsStats(aggregateRepo analytics.OwnerAggregateRepository) gi
 
 		now := time.Now().UTC()
 		overview := loadOwnerOverview(c, aggregateRepo, claims.OrganizationID, endDate, now)
-		restaurantID := strings.TrimSpace(c.Query("restaurantId"))
+		restaurantID := resolveOwnerRestaurantID(c)
 
 		if restaurantID != "" {
-			c.JSON(http.StatusOK, buildOwnerRestaurantStatsResponse(period, startDate, endDate, restaurantID, overview))
+			c.JSON(http.StatusOK, buildOwnerRestaurantStatsResponse(c, period, startDate, endDate, restaurantID, overview, statsRepo))
 			return
 		}
 
@@ -177,6 +193,7 @@ const (
 	freshnessSourceRedis       = "redis"
 	freshnessSourceReplica     = "replica"
 	freshnessSourceRollup      = "rollup"
+	replicaFreshnessMaxAge     = 15 * time.Minute
 )
 
 var validStatsPeriods = map[string]int{
@@ -253,12 +270,17 @@ func loadManagerOverview(
 	overview := managerOverviewResponse{
 		recentOrders:    []map[string]any{},
 		popularItems:    []map[string]any{},
+		revenueTrend:    []map[string]any{},
 		freshnessStatus: freshnessStatusFresh,
 		freshnessAsOf:   now,
 		freshnessSource: freshnessSourceRedis,
+		revenueDelta:    analyticsDeltaPayload(0, 0),
+		ordersDelta:     analyticsDeltaPayload(0, 0),
+		averageDelta:    analyticsDeltaPayload(0, 0),
 	}
 
 	if liveRepo == nil {
+		populateManagerOverviewDeltas(c, rollupRepo, restaurantID, today, &overview)
 		return overview
 	}
 
@@ -269,11 +291,16 @@ func loadManagerOverview(
 		overview.todayAverageOrder = data.TodayAverageOrder
 		overview.activeOrdersCount = data.ActiveOrdersCount
 		overview.servedOrdersCount = data.ServedOrdersCount
+		overview.paidOrdersCount = data.PaidOrdersCount
+		overview.cancelledCount = data.CancelledCount
+		overview.restaurantName = data.RestaurantName
 		if !data.CapturedAt.IsZero() {
 			overview.freshnessAsOf = data.CapturedAt
 		}
 		overview.recentOrders = mapRecentOrders(data.RecentOrders)
 		overview.popularItems = mapPopularItems(data.PopularItems)
+		overview.revenueTrend = mapLiveRevenueTrend(data.RevenueTrend)
+		populateManagerOverviewDeltas(c, rollupRepo, restaurantID, today, &overview)
 		return overview
 	}
 
@@ -283,14 +310,26 @@ func loadManagerOverview(
 			overview.todayRevenue = rollup.TotalRevenue
 			overview.todayOrdersCount = rollup.OrdersCount
 			overview.servedOrdersCount = rollup.ServedCount
+			overview.cancelledCount = rollup.CancelledCount
 			overview.todayAverageOrder = rollup.AverageOrderValue
 			if !rollup.UpdatedAt.IsZero() {
 				overview.freshnessAsOf = rollup.UpdatedAt
 			}
 			overview.freshnessStatus = freshnessStatusStale
 			overview.freshnessSource = freshnessSourceRollup
+			populateManagerOverviewDeltas(c, rollupRepo, restaurantID, today, &overview)
+			return overview
 		}
 	}
+
+	if err != nil {
+		overview.freshnessStatus = freshnessStatusUnavailable
+		overview.freshnessSource = freshnessSourceRollup
+		populateManagerOverviewDeltas(c, rollupRepo, restaurantID, today, &overview)
+		return overview
+	}
+
+	populateManagerOverviewDeltas(c, rollupRepo, restaurantID, today, &overview)
 
 	return overview
 }
@@ -326,11 +365,10 @@ func loadOwnerOverview(
 	overview.activeRestaurants = data.ActiveRestaurants
 	overview.aggregated = data.Aggregated
 	overview.byRestaurant = append([]analytics.RestaurantSummary(nil), data.ByRestaurant...)
-	overview.freshnessStatus = freshnessStatusFresh
+	overview.recentActivity = append([]analytics.RecentActivityEntry(nil), data.RecentActivity...)
+	overview.freshnessSource = freshnessSourceReplica
 	overview.hasData = true
-	if !data.CapturedAt.IsZero() {
-		overview.freshnessAsOf = data.CapturedAt.UTC()
-	}
+	overview.freshnessStatus, overview.freshnessAsOf = deriveReplicaFreshness(now, data.CapturedAt, true)
 
 	return overview
 }
@@ -339,14 +377,20 @@ func buildManagerOverviewResponse(today string, restaurantID string, overview ma
 	return gin.H{
 		"date":                   today,
 		"restaurantId":           restaurantID,
-		"restaurantName":         "",
+		"restaurantName":         overview.restaurantName,
 		"todayRevenue":           overview.todayRevenue,
 		"todayOrdersCount":       overview.todayOrdersCount,
 		"todayAverageOrderValue": overview.todayAverageOrder,
 		"activeOrdersCount":      overview.activeOrdersCount,
 		"servedOrdersCount":      overview.servedOrdersCount,
+		"paidOrdersCount":        overview.paidOrdersCount,
+		"cancelledOrdersCount":   overview.cancelledCount,
+		"revenueDelta":           overview.revenueDelta,
+		"ordersDelta":            overview.ordersDelta,
+		"averageOrderValueDelta": overview.averageDelta,
 		"recentOrders":           overview.recentOrders,
 		"popularItems":           overview.popularItems,
+		"revenueTrend":           overview.revenueTrend,
 		"freshness":              freshnessPayload(overview.freshnessStatus, overview.freshnessAsOf, overview.freshnessSource),
 	}
 }
@@ -362,6 +406,7 @@ func buildOwnerOverviewResponse(today string, organizationID string, overview ow
 		"activeRestaurants": overview.activeRestaurants,
 		"aggregated":        mapOrgAggregated(overview.aggregated),
 		"byRestaurant":      mapByRestaurant(rows),
+		"recentActivity":    mapRecentActivity(overview.recentActivity),
 		"freshness":         freshnessPayload(overview.freshnessStatus, overview.freshnessAsOf, overview.freshnessSource),
 	}
 }
@@ -372,7 +417,8 @@ func buildOwnerAggregateStatsResponse(period string, startDate string, endDate s
 		"startDate":             startDate,
 		"endDate":               endDate,
 		"organizationId":        firstNonEmptyString(overview.organizationID, organizationID),
-		"aggregated":            mapOwnerStatsAggregated(overview.aggregated),
+		"organizationName":      "",
+		"aggregated":            mapOwnerStatsAggregated(overview.aggregated, overview.activeRestaurants),
 		"performanceHighlights": mapPerformanceHighlights(overview.byRestaurant),
 		"revenueTrend":          mapRevenueTrend(overview.aggregated.RevenueTrend),
 		"byRestaurant":          mapStatsByRestaurant(overview.byRestaurant),
@@ -385,27 +431,50 @@ func buildOwnerAggregateStatsResponse(period string, startDate string, endDate s
 	}
 }
 
-func buildOwnerRestaurantStatsResponse(period string, startDate string, endDate string, restaurantID string, overview ownerOverviewSnapshot) gin.H {
+func buildOwnerRestaurantStatsResponse(
+	c *gin.Context,
+	period string,
+	startDate string,
+	endDate string,
+	restaurantID string,
+	overview ownerOverviewSnapshot,
+	statsRepo analytics.ManagerStatsRepository,
+) gin.H {
 	summary, found := findRestaurantSummary(overview.byRestaurant, restaurantID)
 	freshnessStatus := overview.freshnessStatus
-	if !found {
+	freshnessAsOf := overview.freshnessAsOf
+	freshnessSource := overview.freshnessSource
+	statsResult := analytics.StatsResult{
+		Period:         period,
+		StartDate:      startDate,
+		EndDate:        endDate,
+		OrdersByStatus: map[string]int64{},
+	}
+
+	if found && statsRepo != nil {
+		result, replicaAsOf, err := statsRepo.GetStats(c.Request.Context(), restaurantID, period, startDate, endDate)
+		if err == nil {
+			statsResult = mergeStatsResult(statsResult, result)
+			freshnessStatus, freshnessAsOf = deriveReplicaFreshness(time.Now().UTC(), replicaAsOf, statsResultHasAnyData(statsResult))
+		} else {
+			freshnessStatus = freshnessStatusUnavailable
+		}
+	} else if !found {
 		freshnessStatus = freshnessStatusUnavailable
 	}
 
-	return gin.H{
-		"period":            period,
-		"startDate":         startDate,
-		"endDate":           endDate,
-		"restaurantId":      restaurantID,
-		"restaurantName":    summary.Name,
-		"summary":           mapOwnerRestaurantSummary(summary),
-		"revenueByDay":      mapRevenueByDay(overview.aggregated.RevenueTrend),
-		"ordersByStatus":    gin.H{"SERVED": 0, "CANCELLED": 0},
-		"topItems":          []map[string]any{},
-		"revenueByCategory": []map[string]any{},
-		"ordersByHour":      []map[string]any{},
-		"freshness":         freshnessPayload(freshnessStatus, overview.freshnessAsOf, overview.freshnessSource),
+	if len(statsResult.OrdersByStatus) == 0 {
+		statsResult.OrdersByStatus = map[string]int64{
+			"SERVED":    0,
+			"CANCELLED": 0,
+		}
 	}
+
+	payload := buildManagerStatsPayload(statsResult, freshnessStatus, freshnessAsOf, freshnessSource)
+	payload["restaurantId"] = restaurantID
+	payload["restaurantName"] = summary.Name
+
+	return payload
 }
 
 func buildOwnerFeedbackGlobalResponse(organizationID string, overview ownerOverviewSnapshot) gin.H {
@@ -443,8 +512,68 @@ func mergeStatsResult(base analytics.StatsResult, override analytics.StatsResult
 	base.CancelledCount = override.CancelledCount
 	base.AverageOrderValue = override.AverageOrderValue
 	base.PeakHour = override.PeakHour
+	base.PeakDay = override.PeakDay
+	base.RevenueByDay = append([]analytics.StatsRevenueByDayPoint(nil), override.RevenueByDay...)
+	base.OrdersByStatus = cloneOrdersByStatus(override.OrdersByStatus)
+	base.TopItems = append([]analytics.StatsTopItem(nil), override.TopItems...)
+	base.TopRevenueItems = append([]analytics.StatsTopItem(nil), override.TopRevenueItems...)
+	base.RevenueByCategory = append([]analytics.StatsRevenueByCategoryPoint(nil), override.RevenueByCategory...)
+	base.OrdersByHour = append([]analytics.StatsOrdersByHourPoint(nil), override.OrdersByHour...)
+	base.PeakHours = append([]analytics.StatsPeakHourPoint(nil), override.PeakHours...)
+	base.PeakDays = append([]analytics.StatsPeakDayPoint(nil), override.PeakDays...)
+	base.ExtrasRevenue = append([]analytics.StatsExtraRevenuePoint(nil), override.ExtrasRevenue...)
 
 	return base
+}
+
+func buildManagerStatsPayload(statsResult analytics.StatsResult, freshnessStatus string, freshnessAsOf time.Time, freshnessSource string) gin.H {
+	return gin.H{
+		"period":    statsResult.Period,
+		"startDate": statsResult.StartDate,
+		"endDate":   statsResult.EndDate,
+		"summary": gin.H{
+			"totalRevenue":      statsResult.TotalRevenue,
+			"totalOrders":       statsResult.OrdersCount,
+			"averageOrderValue": statsResult.AverageOrderValue,
+			"peakHour":          statsResult.PeakHour,
+			"peakDay":           statsResult.PeakDay,
+		},
+		"revenueByDay":      mapManagerRevenueByDay(statsResult.RevenueByDay),
+		"ordersByStatus":    mapOrdersByStatus(statsResult.OrdersByStatus),
+		"topItems":          mapManagerTopItems(statsResult.TopItems),
+		"topRevenueItems":   mapManagerTopItems(statsResult.TopRevenueItems),
+		"revenueByCategory": mapManagerRevenueByCategory(statsResult.RevenueByCategory),
+		"ordersByHour":      mapManagerOrdersByHour(statsResult.OrdersByHour),
+		"peakHours":         mapManagerPeakHours(statsResult.PeakHours),
+		"peakDays":          mapManagerPeakDays(statsResult.PeakDays),
+		"extrasRevenue":     mapManagerExtrasRevenue(statsResult.ExtrasRevenue),
+		"freshness":         freshnessPayload(freshnessStatus, freshnessAsOf, freshnessSource),
+	}
+}
+
+func resolveOwnerRestaurantID(c *gin.Context) string {
+	if c == nil {
+		return ""
+	}
+
+	if restaurantID := strings.TrimSpace(c.Param("restaurantId")); restaurantID != "" {
+		return restaurantID
+	}
+
+	return strings.TrimSpace(c.Query("restaurantId"))
+}
+
+func cloneOrdersByStatus(source map[string]int64) map[string]int64 {
+	if len(source) == 0 {
+		return map[string]int64{}
+	}
+
+	cloned := make(map[string]int64, len(source))
+	for key, value := range source {
+		cloned[key] = value
+	}
+
+	return cloned
 }
 
 func mapRecentOrders(orders []analytics.LiveRecentOrder) []map[string]any {
@@ -456,7 +585,22 @@ func mapRecentOrders(orders []analytics.LiveRecentOrder) []map[string]any {
 			"totalPrice":  order.TotalPrice,
 			"status":      order.Status,
 			"itemCount":   order.ItemCount,
+			"guestCount":  order.GuestCount,
 			"createdAt":   order.CreatedAt,
+		})
+	}
+
+	return result
+}
+
+func mapLiveRevenueTrend(points []analytics.LiveRevenueTrendPoint) []map[string]any {
+	result := make([]map[string]any, 0, len(points))
+	for _, point := range points {
+		result = append(result, map[string]any{
+			"bucketStart": point.BucketStart,
+			"label":       point.Label,
+			"revenue":     point.Revenue,
+			"ordersCount": point.OrdersCount,
 		})
 	}
 
@@ -477,6 +621,112 @@ func mapPopularItems(items []analytics.LivePopularItem) []map[string]any {
 	return result
 }
 
+func mapManagerRevenueByDay(points []analytics.StatsRevenueByDayPoint) []map[string]any {
+	result := make([]map[string]any, 0, len(points))
+	for _, point := range points {
+		result = append(result, map[string]any{
+			"date":        point.Date,
+			"revenue":     point.Revenue,
+			"ordersCount": point.OrdersCount,
+		})
+	}
+
+	return result
+}
+
+func mapOrdersByStatus(statuses map[string]int64) gin.H {
+	result := gin.H{}
+	for key, value := range statuses {
+		result[key] = value
+	}
+
+	return result
+}
+
+func mapManagerTopItems(items []analytics.StatsTopItem) []map[string]any {
+	result := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		result = append(result, map[string]any{
+			"menuItemId":         item.MenuItemID,
+			"name":               item.Name,
+			"orderedCount":       item.OrderedCount,
+			"revenue":            item.Revenue,
+			"percentageOfOrders": item.PercentageOfOrders,
+		})
+	}
+
+	return result
+}
+
+func mapManagerRevenueByCategory(points []analytics.StatsRevenueByCategoryPoint) []map[string]any {
+	result := make([]map[string]any, 0, len(points))
+	for _, point := range points {
+		result = append(result, map[string]any{
+			"categoryId": point.CategoryID,
+			"name":       point.Name,
+			"revenue":    point.Revenue,
+			"percentage": point.Percentage,
+		})
+	}
+
+	return result
+}
+
+func mapManagerOrdersByHour(points []analytics.StatsOrdersByHourPoint) []map[string]any {
+	result := make([]map[string]any, 0, len(points))
+	for _, point := range points {
+		result = append(result, map[string]any{
+			"hour":        point.Hour,
+			"ordersCount": point.OrdersCount,
+		})
+	}
+
+	return result
+}
+
+func mapManagerPeakHours(points []analytics.StatsPeakHourPoint) []map[string]any {
+	result := make([]map[string]any, 0, len(points))
+	for _, point := range points {
+		result = append(result, map[string]any{
+			"startHour":   point.StartHour,
+			"endHour":     point.EndHour,
+			"revenue":     point.Revenue,
+			"ordersCount": point.OrdersCount,
+		})
+	}
+
+	return result
+}
+
+func mapManagerPeakDays(points []analytics.StatsPeakDayPoint) []map[string]any {
+	result := make([]map[string]any, 0, len(points))
+	for _, point := range points {
+		result = append(result, map[string]any{
+			"date":        point.Date,
+			"label":       point.Label,
+			"revenue":     point.Revenue,
+			"ordersCount": point.OrdersCount,
+		})
+	}
+
+	return result
+}
+
+func mapManagerExtrasRevenue(points []analytics.StatsExtraRevenuePoint) []map[string]any {
+	result := make([]map[string]any, 0, len(points))
+	for _, point := range points {
+		result = append(result, map[string]any{
+			"extraId":    point.ExtraID,
+			"name":       point.Name,
+			"revenue":    point.Revenue,
+			"percentage": point.Percentage,
+			"quantity":   point.Quantity,
+		})
+	}
+
+	return result
+}
+
 func mapOrgAggregated(agg analytics.OrgAggregatedMetrics) gin.H {
 	return gin.H{
 		"todayRevenue":           agg.TodayRevenue,
@@ -485,6 +735,8 @@ func mapOrgAggregated(agg analytics.OrgAggregatedMetrics) gin.H {
 		"activeOrdersCount":      agg.ActiveOrdersCount,
 		"servedOrdersCount":      agg.ServedOrdersCount,
 		"totalStaff":             agg.TotalStaff,
+		"activeStaffCount":       agg.ActiveStaffCount,
+		"averageRating":          agg.AverageRating,
 		"revenueTrend":           mapRevenueTrend(agg.RevenueTrend),
 	}
 }
@@ -492,24 +744,33 @@ func mapOrgAggregated(agg analytics.OrgAggregatedMetrics) gin.H {
 func mapByRestaurant(summaries []analytics.RestaurantSummary) []map[string]any {
 	result := make([]map[string]any, 0, len(summaries))
 	for _, summary := range summaries {
+		todayAverageOrderValue := 0.0
+		if summary.TodayOrdersCount > 0 {
+			todayAverageOrderValue = summary.TodayRevenue / float64(summary.TodayOrdersCount)
+		}
+
 		result = append(result, map[string]any{
-			"restaurantId":      summary.RestaurantID,
-			"name":              summary.Name,
-			"todayRevenue":      summary.TodayRevenue,
-			"todayOrdersCount":  summary.TodayOrdersCount,
-			"activeOrdersCount": summary.ActiveOrdersCount,
-			"averageRating":     summary.AverageRating,
+			"restaurantId":           summary.RestaurantID,
+			"name":                   summary.Name,
+			"todayRevenue":           summary.TodayRevenue,
+			"todayOrdersCount":       summary.TodayOrdersCount,
+			"todayAverageOrderValue": todayAverageOrderValue,
+			"activeOrdersCount":      summary.ActiveOrdersCount,
+			"activeStaffCount":       summary.ActiveStaffCount,
+			"averageRating":          summary.AverageRating,
 		})
 	}
 
 	return result
 }
 
-func mapOwnerStatsAggregated(agg analytics.OrgAggregatedMetrics) gin.H {
+func mapOwnerStatsAggregated(agg analytics.OrgAggregatedMetrics, activeRestaurants int) gin.H {
 	return gin.H{
 		"totalRevenue":      agg.TodayRevenue,
 		"totalOrders":       agg.TodayOrdersCount,
 		"averageOrderValue": agg.TodayAverageOrder,
+		"activeRestaurants": activeRestaurants,
+		"averageRating":     agg.AverageRating,
 	}
 }
 
@@ -552,6 +813,8 @@ func mapStatsByRestaurant(summaries []analytics.RestaurantSummary) []map[string]
 			"totalRevenue":      summary.TodayRevenue,
 			"totalOrders":       summary.TodayOrdersCount,
 			"averageOrderValue": averageOrderValue,
+			"activeStaffCount":  summary.ActiveStaffCount,
+			"averageRating":     summary.AverageRating,
 		})
 	}
 
@@ -702,6 +965,42 @@ func mapFeedbackRankings(summaries []analytics.RestaurantSummary) []map[string]a
 	return result
 }
 
+func mapRecentActivity(entries []analytics.RecentActivityEntry) []map[string]any {
+	result := make([]map[string]any, 0, len(entries))
+	for _, entry := range entries {
+		activityType, ok := normalizeOwnerRecentActivityType(entry.Type)
+		if !ok {
+			continue
+		}
+
+		result = append(result, map[string]any{
+			"activityId":     entry.ActivityID,
+			"restaurantId":   entry.RestaurantID,
+			"restaurantName": entry.RestaurantName,
+			"type":           activityType,
+			"description":    entry.Description,
+			"occurredAt":     entry.OccurredAt.UTC().Format(time.RFC3339),
+		})
+	}
+
+	return result
+}
+
+func normalizeOwnerRecentActivityType(activityType string) (string, bool) {
+	switch strings.TrimSpace(activityType) {
+	case "order_created", "order_cancelled":
+		return "order_created", true
+	case "order_paid", "promotion_redeemed":
+		return "order_paid", true
+	case "feedback_received", "feedback_submitted":
+		return "feedback_received", true
+	case "staff_changed", "staff_created", "staff_updated", "staff_deactivated", "staff_reactivated", "staff_deleted":
+		return "staff_changed", true
+	default:
+		return "", false
+	}
+}
+
 func firstNonEmptyString(value string, fallback string) string {
 	if strings.TrimSpace(value) == "" {
 		return fallback
@@ -716,4 +1015,105 @@ func firstNonEmptyDate(value string, fallback string) string {
 	}
 
 	return value
+}
+
+func deriveReplicaFreshness(now time.Time, replicaAsOf time.Time, hasData bool) (string, time.Time) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+
+	if replicaAsOf.IsZero() {
+		if hasData {
+			return freshnessStatusStale, now
+		}
+		return freshnessStatusUnavailable, now
+	}
+
+	asOf := replicaAsOf.UTC()
+	if !hasData {
+		return freshnessStatusUnavailable, asOf
+	}
+
+	if now.UTC().Sub(asOf) > replicaFreshnessMaxAge {
+		return freshnessStatusStale, asOf
+	}
+
+	return freshnessStatusFresh, asOf
+}
+
+func statsResultHasAnyData(result analytics.StatsResult) bool {
+	if result.TotalRevenue > 0 ||
+		result.OrdersCount > 0 ||
+		result.ServedCount > 0 ||
+		result.CancelledCount > 0 ||
+		result.AverageOrderValue > 0 ||
+		result.PeakDay != "" ||
+		result.PeakHour != "" {
+		return true
+	}
+
+	if len(result.RevenueByDay) > 0 ||
+		len(result.OrdersByStatus) > 0 ||
+		len(result.TopItems) > 0 ||
+		len(result.TopRevenueItems) > 0 ||
+		len(result.RevenueByCategory) > 0 ||
+		len(result.OrdersByHour) > 0 ||
+		len(result.PeakHours) > 0 ||
+		len(result.PeakDays) > 0 ||
+		len(result.ExtrasRevenue) > 0 {
+		return true
+	}
+
+	return false
+}
+
+func populateManagerOverviewDeltas(c *gin.Context, rollupRepo analytics.ManagerRollupRepository, restaurantID string, today string, overview *managerOverviewResponse) {
+	if overview == nil {
+		return
+	}
+
+	if rollupRepo == nil {
+		return
+	}
+
+	todayDate, err := time.Parse(dateLayout, today)
+	if err != nil {
+		return
+	}
+
+	yesterday := todayDate.AddDate(0, 0, -1).Format(dateLayout)
+	rollup, ok, err := rollupRepo.GetDailyRollup(c.Request.Context(), restaurantID, yesterday)
+	if err != nil || !ok {
+		overview.revenueDelta = analyticsDeltaPayload(overview.todayRevenue, 0)
+		overview.ordersDelta = analyticsDeltaPayload(float64(overview.todayOrdersCount), 0)
+		overview.averageDelta = analyticsDeltaPayload(overview.todayAverageOrder, 0)
+		return
+	}
+
+	overview.revenueDelta = analyticsDeltaPayload(overview.todayRevenue, rollup.TotalRevenue)
+	overview.ordersDelta = analyticsDeltaPayload(float64(overview.todayOrdersCount), float64(rollup.OrdersCount))
+	overview.averageDelta = analyticsDeltaPayload(overview.todayAverageOrder, rollup.AverageOrderValue)
+}
+
+func analyticsDeltaPayload(current float64, previous float64) map[string]any {
+	value := current - previous
+	direction := "flat"
+	switch {
+	case value > 0:
+		direction = "up"
+	case value < 0:
+		direction = "down"
+	}
+
+	var percentage any
+	if previous != 0 {
+		percentage = (value / previous) * 100
+	}
+
+	return map[string]any{
+		"value":           value,
+		"percentage":      percentage,
+		"direction":       direction,
+		"comparisonLabel": "vs yesterday",
+	}
 }

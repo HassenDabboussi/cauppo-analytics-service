@@ -23,6 +23,7 @@ func TestSprint10OwnerAnalyticsOverview_SuccessContract(t *testing.T) {
 		"activeRestaurants",
 		"aggregated",
 		"byRestaurant",
+		"recentActivity",
 		"freshness",
 	})
 
@@ -34,6 +35,8 @@ func TestSprint10OwnerAnalyticsOverview_SuccessContract(t *testing.T) {
 		"activeOrdersCount",
 		"servedOrdersCount",
 		"totalStaff",
+		"activeStaffCount",
+		"averageRating",
 		"revenueTrend",
 	})
 	rows := decodeJSONArrayObjects(t, payload["byRestaurant"])
@@ -45,8 +48,12 @@ func TestSprint10OwnerAnalyticsOverview_SuccessContract(t *testing.T) {
 		"name",
 		"todayRevenue",
 		"todayOrdersCount",
+		"todayAverageOrderValue",
 		"activeOrdersCount",
+		"activeStaffCount",
+		"averageRating",
 	})
+	assertJSONArrayLength(t, payload["recentActivity"], 0)
 	assertFreshnessContract(t, decodeFreshnessPayload(t, response))
 }
 
@@ -60,6 +67,7 @@ func TestSprint10OwnerAnalyticsOverview_EmptyDataContract(t *testing.T) {
 		"organizationId",
 		"aggregated",
 		"byRestaurant",
+		"recentActivity",
 		"freshness",
 	})
 
@@ -74,6 +82,8 @@ func TestSprint10OwnerAnalyticsOverview_EmptyDataContract(t *testing.T) {
 		"activeOrdersCount",
 		"servedOrdersCount",
 		"totalStaff",
+		"activeStaffCount",
+		"averageRating",
 		"revenueTrend",
 	})
 	assertJSONNumberFieldEquals(t, aggregated, "todayRevenue", 0)
@@ -82,8 +92,11 @@ func TestSprint10OwnerAnalyticsOverview_EmptyDataContract(t *testing.T) {
 	assertJSONNumberFieldEquals(t, aggregated, "activeOrdersCount", 0)
 	assertJSONNumberFieldEquals(t, aggregated, "servedOrdersCount", 0)
 	assertJSONNumberFieldEquals(t, aggregated, "totalStaff", 0)
+	assertJSONNumberFieldEquals(t, aggregated, "activeStaffCount", 0)
+	assertJSONNumberFieldEquals(t, aggregated, "averageRating", 0)
 	assertJSONArrayLength(t, aggregated["revenueTrend"], 0)
 	assertJSONArrayLength(t, payload["byRestaurant"], 0)
+	assertJSONArrayLength(t, payload["recentActivity"], 0)
 	assertFreshnessStatus(t, response, "unavailable")
 }
 
@@ -96,6 +109,7 @@ func TestSprint10OwnerAnalyticsOverview_FilteredRestaurantContract(t *testing.T)
 	payload := assertSuccessPayloadFields(t, response, []string{
 		"organizationId",
 		"byRestaurant",
+		"recentActivity",
 		"freshness",
 	})
 
@@ -105,6 +119,7 @@ func TestSprint10OwnerAnalyticsOverview_FilteredRestaurantContract(t *testing.T)
 		t.Fatalf("filtered byRestaurant length = %d, want 1; body = %s", len(rows), response.Body.String())
 	}
 	assertJSONStringFieldEquals(t, rows[0], "restaurantId", "rest-001")
+	assertJSONArrayLength(t, payload["recentActivity"], 0)
 	assertFreshnessContract(t, decodeFreshnessPayload(t, response))
 }
 
@@ -119,6 +134,7 @@ func TestSprint10OwnerAnalyticsStats_AggregateSuccessContract(t *testing.T) {
 		"startDate",
 		"endDate",
 		"organizationId",
+		"organizationName",
 		"aggregated",
 		"revenueTrend",
 		"byRestaurant",
@@ -130,6 +146,8 @@ func TestSprint10OwnerAnalyticsStats_AggregateSuccessContract(t *testing.T) {
 		"totalRevenue",
 		"totalOrders",
 		"averageOrderValue",
+		"activeRestaurants",
+		"averageRating",
 	})
 	rows := decodeJSONArrayObjects(t, payload["byRestaurant"])
 	if len(rows) == 0 {
@@ -141,6 +159,8 @@ func TestSprint10OwnerAnalyticsStats_AggregateSuccessContract(t *testing.T) {
 		"totalRevenue",
 		"totalOrders",
 		"averageOrderValue",
+		"activeStaffCount",
+		"averageRating",
 	})
 	assertFreshnessContract(t, decodeFreshnessPayload(t, response))
 }
@@ -164,10 +184,14 @@ func TestSprint10OwnerAnalyticsStats_EmptyDataContract(t *testing.T) {
 		"totalRevenue",
 		"totalOrders",
 		"averageOrderValue",
+		"activeRestaurants",
+		"averageRating",
 	})
 	assertJSONNumberFieldEquals(t, aggregated, "totalRevenue", 0)
 	assertJSONNumberFieldEquals(t, aggregated, "totalOrders", 0)
 	assertJSONNumberFieldEquals(t, aggregated, "averageOrderValue", 0)
+	assertJSONNumberFieldEquals(t, aggregated, "activeRestaurants", 0)
+	assertJSONNumberFieldEquals(t, aggregated, "averageRating", 0)
 	assertJSONArrayLength(t, payload["revenueTrend"], 0)
 	assertJSONArrayLength(t, payload["byRestaurant"], 0)
 	assertFreshnessStatus(t, response, "unavailable")
@@ -188,8 +212,12 @@ func TestSprint10OwnerAnalyticsStats_FilteredRestaurantContract(t *testing.T) {
 		"revenueByDay",
 		"ordersByStatus",
 		"topItems",
+		"topRevenueItems",
 		"revenueByCategory",
 		"ordersByHour",
+		"peakHours",
+		"peakDays",
+		"extrasRevenue",
 		"freshness",
 	})
 
@@ -202,6 +230,51 @@ func TestSprint10OwnerAnalyticsStats_FilteredRestaurantContract(t *testing.T) {
 	assertJSONStringFieldEquals(t, payload, "restaurantId", "rest-001")
 	assertJSONObjectFields(t, payload["ordersByStatus"], []string{"SERVED", "CANCELLED"})
 	assertFreshnessContract(t, decodeFreshnessPayload(t, response))
+}
+
+func TestSprint10OwnerAnalyticsByRestaurantAlias_AggregateSuccessContract(t *testing.T) {
+	engine := newAnalyticsContractRouter(map[string]middleware.AuthClaims{
+		"owner-token": ownerClaims("org-001"),
+	})
+
+	response := performAnalyticsRequest(engine, http.MethodGet, "/v1/owner/analytics/by-restaurant?period=week", "owner-token")
+	assertContractSuccessResponse(t, response, []string{
+		"period",
+		"startDate",
+		"endDate",
+		"organizationId",
+		"organizationName",
+		"aggregated",
+		"revenueTrend",
+		"byRestaurant",
+		"freshness",
+	})
+}
+
+func TestSprint10OwnerRestaurantAnalyticsAlias_FilteredSuccessContract(t *testing.T) {
+	engine := newAnalyticsContractRouter(map[string]middleware.AuthClaims{
+		"owner-token": ownerClaims("org-001"),
+	})
+
+	response := performAnalyticsRequest(engine, http.MethodGet, "/v1/owner/restaurants/rest-001/analytics?period=week", "owner-token")
+	assertContractSuccessResponse(t, response, []string{
+		"period",
+		"startDate",
+		"endDate",
+		"restaurantId",
+		"restaurantName",
+		"summary",
+		"revenueByDay",
+		"ordersByStatus",
+		"topItems",
+		"topRevenueItems",
+		"revenueByCategory",
+		"ordersByHour",
+		"peakHours",
+		"peakDays",
+		"extrasRevenue",
+		"freshness",
+	})
 }
 
 func TestSprint10OwnerAnalyticsFeedbackGlobal_SuccessContract(t *testing.T) {

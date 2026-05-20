@@ -109,8 +109,8 @@ func TestOwnerAnalyticsOverview_OrganizationScopedAggregatesExcludeOtherOrganiza
 		t.Fatalf("freshness.status = %q, want %q", payload.Freshness.Status, "fresh")
 	}
 
-	if payload.Freshness.Source != "rollup" {
-		t.Fatalf("freshness.source = %q, want %q", payload.Freshness.Source, "rollup")
+	if payload.Freshness.Source != "replica" {
+		t.Fatalf("freshness.source = %q, want %q", payload.Freshness.Source, "replica")
 	}
 }
 

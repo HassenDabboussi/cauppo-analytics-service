@@ -43,12 +43,9 @@ func TestComposeBackedBootstrap_RequiresGoServiceSchemaInitBeforeTrustingMenuOrd
 		"--wait-timeout",
 		"60",
 		"postgres",
-		"redis",
-		"rabbitmq",
-		"menu-service",
-		"order-service",
-		"analytics-service",
-		"notification-service",
+		"menu-service-db-init",
+		"order-service-db-init",
+		"analytics-service-db-init",
 	)
 
 	counts := composeBootstrapReadSchemaCounts(t, composeBootstrapSchemaDatabases)
@@ -64,8 +61,8 @@ func TestComposeBackedBootstrap_RequiresGoServiceSchemaInitBeforeTrustingMenuOrd
 			"Compose-backed isolated-test preconditions left the Go-service _test databases without migrated application tables.",
 			fmt.Sprintf("Missing schemas: %s", strings.Join(missingSchemas, ", ")),
 			fmt.Sprintf("Observed public table counts: %s", composeBootstrapFormatCounts(composeBootstrapSchemaDatabases, counts)),
-			"Expected trusted isolated-test state: menu-service, order-service, analytics-service, and analytics read-store must be schema-ready before the Go lane can trust compose-backed verification.",
-			"Observed bootstrap path: approved isolated-test compose-backed preconditions reached the real stack, but one or more Go-service schema-init steps had not completed before these public tables were checked.",
+			"Expected trusted isolated-test state: menu-service-db-init, order-service-db-init, analytics-service-db-init, and the analytics read-store must be schema-ready before the Go lane can trust compose-backed verification.",
+			"Observed bootstrap path: approved isolated-test compose-backed preconditions reached the real schema-init services, but one or more Go-service migrations had not completed before these public tables were checked.",
 		}, "\n"))
 	}
 }
